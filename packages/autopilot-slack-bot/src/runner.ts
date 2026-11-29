@@ -20,7 +20,12 @@ import { capture, killAll, run } from "../../autopilot-run/src/exec.ts";
 import { loadModelTable, MODELS_PATH, resolveTaskChain } from "../../autopilot-run/src/models.ts";
 import { resolveStateDir, tryAcquireLock } from "../../autopilot-task/src/lock.ts";
 import { resolveSlackRuntimeEnv, type SlackBotConfig } from "./config.ts";
-import { buildSlackPrompt, type SlackThreadMessage, splitSlackMessage } from "./prompt.ts";
+import {
+  buildSlackPrompt,
+  extractThreadDeltaSince,
+  type SlackThreadMessage,
+  splitSlackMessage,
+} from "./prompt.ts";
 import { ThreadQueue } from "./queue.ts";
 import { type BotIdentity, EventRouter, type RouteDecision, type SlackEvent } from "./router.ts";
 import { SlackApiError, SlackWebClient, SocketModeClient } from "./slack.ts";
@@ -454,6 +459,15 @@ export async function runSlackBot(opts: RunSlackBotOptions): Promise<number> {
       let result: AgentExecutionResult | null = null;
 
       if (saved?.agent && saved.sessionId) {
+        const resumeHistory = await fetchThreadMessagesSafe(decision.channel, decision.threadTs);
+        if (shutdownController.signal.aborted) return;
+        const resumeDelta = resumeHistory.ok
+          ? extractThreadDeltaSince(
+              resumeHistory.messages,
+              saved.lastProcessedTs,
+              decision.messageTs,
+            )
+          : null;
         const resumeInv: Invocation = {
           agent: saved.agent,
           ...(saved.model ? { model: saved.model } : {}),
@@ -468,7 +482,8 @@ export async function runSlackBot(opts: RunSlackBotOptions): Promise<number> {
           workdir,
           decision,
           sessionMode: "resume",
-          threadMessages: null,
+          threadMessages: resumeDelta,
+          threadHistoryError: resumeHistory.error,
         });
 
         const beforeWorkdir = await snapshotWorkdir(workdir);

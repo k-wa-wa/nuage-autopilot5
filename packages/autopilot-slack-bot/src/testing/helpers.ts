@@ -135,7 +135,9 @@ export function createMockSlackServer(opts: {
   failRepliesError?: string;
   repliesDelayMs?: number;
   failPostOnCall?: number;
+  postDelayMs?: number;
   onRepliesCalled?: () => void;
+  onPostCalled?: (callCount: number) => void;
   authorizeRequest?: (method: string, authorization: string | null) => boolean;
   threads?: Record<string, Array<Record<string, unknown>>>;
 }) {
@@ -208,6 +210,10 @@ export function createMockSlackServer(opts: {
       }
       if (method === "chat.postMessage") {
         postCounter++;
+        opts.onPostCalled?.(postCounter);
+        if (opts.postDelayMs) {
+          await Bun.sleep(opts.postDelayMs);
+        }
         if (opts.failPostOnCall !== undefined && postCounter === opts.failPostOnCall) {
           return Response.json({ ok: false, error: "channel_not_found" });
         }

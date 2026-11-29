@@ -979,4 +979,58 @@ process.exit(res.status ?? 1);
       expect(await botPromise).toBe(0);
     }
   });
+
+  test("分割 chat.postMessage の 1 通目送信中に SIGTERM を受けても全チャンクを送り切ってから終了する", async () => {
+    const longReply = `${"あ".repeat(3700)}\n${"い".repeat(500)}`;
+    const w = setupWorld(cleanups, {
+      claude: { code: 0, stdout: longReply },
+    });
+    const modelsFile = join(w.root, "models.yaml");
+    writeFileSync(modelsFile, "roles:\n  impl: [claude]\n");
+    process.env.AUTOPILOT_MODELS = modelsFile;
+
+    const mock = createMockSlackServer({
+      postDelayMs: 60,
+      onPostCalled: (count) => {
+        if (count === 1) {
+          // 1 通目の HTTP 送信中に SIGTERM を送る
+          setTimeout(() => {
+            process.emit("SIGTERM", "SIGTERM");
+          }, 15);
+        }
+      },
+    });
+    w.servers.push(mock.srv);
+    process.env.SLACK_API_BASE_URL = mock.baseUrl;
+    process.env.SLACK_BOT_TOKEN = "xoxb-spiffe";
+    process.env.SLACK_APP_TOKEN = "xapp-spiffe";
+
+    const cfg = parseSlackBotConfig(
+      JSON.stringify({ name: "sigterm-during-post-bot", soulFile: w.soul }),
+    );
+    const botPromise = runSlackBot({
+      config: cfg,
+      pingIntervalMs: 0,
+      inactivityTimeoutMs: 10_000,
+      helloTimeoutMs: 5000,
+      initialBackoffMs: 20,
+      maxBackoffMs: 50,
+      authRetryInitialMs: 10,
+      authRetryMaxMs: 20,
+    });
+
+    await waitFor(() => mock.wsClients.size === 1);
+    mock.emitEvent({
+      type: "app_mention",
+      channel: "C1",
+      user: "U1",
+      ts: "100.1",
+      text: "<@U_CUSTOM_BOT> 長文返信",
+    });
+
+    expect(await botPromise).toBe(0);
+    expect(mock.posted).toHaveLength(2);
+    expect(mock.posted[0]!.text).toBe("あ".repeat(3700));
+    expect(mock.posted[1]!.text).toBe("い".repeat(500));
+  });
 });

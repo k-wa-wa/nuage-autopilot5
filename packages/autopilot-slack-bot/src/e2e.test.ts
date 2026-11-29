@@ -92,15 +92,16 @@ describe("autopilot-slack-bot E2E", () => {
     process.env.AUTOPILOT_MODELS = modelsFile;
     process.env.ORCA_PANE_KEY = "should-not-leak";
 
+    const threadMessages: Array<Record<string, unknown>> = [
+      { ts: "100.1", bot_id: "B_AM", username: "alertmanager", text: "[firing] HighErrorRate" },
+      { ts: "100.2", user: "U_ALICE", text: "<@U_DYN_BOT> 原因を調べて", thread_ts: "100.1" },
+    ];
     const mock = createMockSlackServer({
       botUserId: "U_DYN_BOT",
       botId: "B_DYN_BOT",
       authFailCount: 2,
       threads: {
-        "C_OPS:100.1": [
-          { ts: "100.1", bot_id: "B_AM", username: "alertmanager", text: "[firing] HighErrorRate" },
-          { ts: "100.2", user: "U_ALICE", text: "<@U_DYN_BOT> 原因を調べて", thread_ts: "100.1" },
-        ],
+        "C_OPS:100.1": threadMessages,
       },
     });
     w.servers.push(mock.srv);
@@ -165,13 +166,34 @@ describe("autopilot-slack-bot E2E", () => {
     expect(mock.repliesCalls).toEqual([{ channel: "C_OPS", ts: "100.1" }]);
 
     // 参加済みスレッド内であっても、メンション無しの人間どうしの投稿や別 bot 宛て投稿は無視する
+    threadMessages.push(
+      {
+        ts: "100.25",
+        user: "U_ALICE",
+        thread_ts: "100.1",
+        text: "関連 PR も後で見ようね（間の補足メモ）",
+      },
+      {
+        ts: "100.26",
+        user: "U_ALICE",
+        thread_ts: "100.1",
+        text: "<@U_ECHO_BOT> ping",
+      },
+      {
+        ts: "100.27",
+        bot_id: "B_AM",
+        username: "alertmanager",
+        thread_ts: "100.1",
+        text: "[resolved] HighErrorRate",
+      },
+    );
     mock.emitEvent({
       type: "message",
       channel: "C_OPS",
       user: "U_ALICE",
       ts: "100.25",
       thread_ts: "100.1",
-      text: "関連 PR も後で見ようね",
+      text: "関連 PR も後で見ようね（間の補足メモ）",
     });
     mock.emitEvent({
       type: "message",
@@ -185,7 +207,13 @@ describe("autopilot-slack-bot E2E", () => {
     expect(mock.posted).toHaveLength(1);
     expect(w.readCalls()).toHaveLength(1);
 
-    // 同じスレッドで @bot メンションされたときだけ resume で会話を継続する
+    // 同じスレッドで @bot メンションされたときだけ resume で会話を継続し、間の投稿も届く
+    threadMessages.push({
+      ts: "100.3",
+      user: "U_ALICE",
+      thread_ts: "100.1",
+      text: "<@U_DYN_BOT> 関連 PR も見て",
+    });
     mock.emitEvent({
       type: "app_mention",
       channel: "C_OPS",
@@ -209,7 +237,7 @@ describe("autopilot-slack-bot E2E", () => {
 
     await waitFor(() => mock.posted.length === 3);
     expect(mock.posted[2]!.text).toBe("新規セッションで引き継ぎ完了");
-    expect(mock.repliesCalls).toHaveLength(2);
+    expect(mock.repliesCalls).toHaveLength(4);
 
     process.emit("SIGTERM", "SIGTERM");
     expect(await botPromise).toBe(0);
@@ -221,6 +249,9 @@ describe("autopilot-slack-bot E2E", () => {
     expect(calls[0]!.prompt).toContain("[firing] HighErrorRate");
     expect(calls[1]!.args).toContain("--conversation");
     expect(calls[1]!.args).toContain("agy-conv-1");
+    expect(calls[1]!.prompt).toContain("間の補足メモ");
+    expect(calls[1]!.prompt).toContain("[resolved] HighErrorRate");
+    expect(calls[1]!.prompt).not.toContain("[100.1]");
     expect(calls[2]!.args).toContain("--conversation");
     expect(calls[2]!.args).toContain("agy-conv-1");
     expect(calls[3]!.args).not.toContain("--conversation");

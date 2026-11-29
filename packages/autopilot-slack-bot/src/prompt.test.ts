@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { SlackBotConfig } from "./config.ts";
-import { buildSlackPrompt, formatThreadHistory, splitSlackMessage } from "./prompt.ts";
+import {
+  buildSlackPrompt,
+  extractThreadDeltaSince,
+  formatThreadHistory,
+  splitSlackMessage,
+} from "./prompt.ts";
 
 const baseConfig: SlackBotConfig = {
   name: "ops-bot",
@@ -288,6 +293,75 @@ describe("buildSlackPrompt", () => {
     });
     expect(prompt).toContain("人間からの調査・対応依頼である");
     expect(prompt).toContain("判断材料としてのみ参照し");
+  });
+
+  test("extractThreadDeltaSince は前回処理 ts 以降の差分投稿のみ抽出し、resume プロンプトへ反映する", () => {
+    const messages = [
+      { ts: "100.1", bot_id: "B_AM", username: "alertmanager", text: "[firing] Alert" },
+      { ts: "100.2", user: "U1", text: "<@U_BOT> 調べて" },
+      { ts: "100.21", bot_id: "B_BOT", username: "autopilot", text: "一次調査完了" },
+      { ts: "100.25", user: "U2", text: "CPU 使用率も上がっているかも" },
+      { ts: "100.26", bot_id: "B_AM", username: "alertmanager", text: "[resolved] Alert" },
+      { ts: "100.3", user: "U1", text: "<@U_BOT> これで直して" },
+    ];
+
+    expect(extractThreadDeltaSince(messages, "100.2", "100.3").map((m) => m.ts)).toEqual([
+      "100.21",
+      "100.25",
+      "100.26",
+    ]);
+    // 前回 ts が履歴から欠落していても ts 比較で後続のみ抽出する
+    expect(extractThreadDeltaSince(messages, "100.22", "100.3").map((m) => m.ts)).toEqual([
+      "100.25",
+      "100.26",
+    ]);
+
+    const resumeWithDelta = buildSlackPrompt({
+      config: baseConfig,
+      botDisplayName: "autopilot-bot",
+      soulText: "# SOUL",
+      nowIso: "2026-11-29T00:00:00.000Z",
+      workdir: "/tmp/work",
+      decision: {
+        kind: "app_mention",
+        channel: "C01",
+        threadTs: "100.1",
+        messageTs: "100.3",
+        event: {
+          type: "app_mention",
+          channel: "C01",
+          thread_ts: "100.1",
+          ts: "100.3",
+          user: "U1",
+          text: "<@U_BOT> これで直して",
+        },
+      },
+      sessionMode: "resume",
+      threadMessages: extractThreadDeltaSince(messages, "100.2", "100.3"),
+    });
+    expect(resumeWithDelta).toContain("前回の応答以降にスレッドへ追加された投稿");
+    expect(resumeWithDelta).toContain("CPU 使用率も上がっているかも");
+    expect(resumeWithDelta).toContain("[resolved] Alert");
+    expect(resumeWithDelta).not.toContain("[100.1]");
+
+    const resumeWithoutDelta = buildSlackPrompt({
+      config: baseConfig,
+      botDisplayName: "autopilot-bot",
+      soulText: "# SOUL",
+      nowIso: "2026-11-29T00:00:00.000Z",
+      workdir: "/tmp/work",
+      decision: {
+        kind: "app_mention",
+        channel: "C01",
+        threadTs: "100.1",
+        messageTs: "100.3",
+        event: { type: "app_mention", channel: "C01", thread_ts: "100.1", ts: "100.3", text: "次" },
+      },
+      sessionMode: "resume",
+      threadMessages: [],
+    });
+    expect(resumeWithoutDelta).not.toContain("## スレッド文脈（履歴）");
+    expect(resumeWithoutDelta).not.toContain("(スレッド履歴なし)");
   });
 });
 

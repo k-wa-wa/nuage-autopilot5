@@ -417,6 +417,62 @@ describe("SlackWebClient", () => {
     expect(postCalls).toBe(1);
   });
 
+  test("停止要求後でも送信中の chat.postMessage は requestTimeoutMs まで完了を待ち、リトライ待ちのみ中断する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-slack-post-abort-"));
+    tempDirs.push(dir);
+    const botFile = join(dir, "bot.jwt");
+    writeFileSync(botFile, "bot-jwt\n");
+
+    const ac = new AbortController();
+    let seen = 0;
+    const client = new SlackWebClient({
+      apiBaseUrl: "https://monitoring.wpcapp.net/slack/api",
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: "app",
+      requestTimeoutMs: 1000,
+      tokenRefreshTimeoutMs: 60_000,
+      tokenRefreshInitialDelayMs: 10_000,
+      signal: ac.signal,
+      fetchFn: (async (_input: string | URL | Request, init?: RequestInit) => {
+        seen++;
+        if (seen === 1) {
+          // 1 通目の HTTP 送信中に停止要求が来ても fetch 自体は中断されずに返る
+          setTimeout(() => ac.abort(), 15);
+          await Bun.sleep(45);
+          expect(init?.signal?.aborted).toBe(false);
+          return Response.json({ ok: true, channel: "C1", ts: "10.1" });
+        }
+        if (seen === 2) {
+          // 既に abort 済みでも 2 通目の初回送信自体は実行される
+          return Response.json({ ok: true, channel: "C1", ts: "10.2" });
+        }
+        // invalid_auth でリトライ待ちに入る場合のみ abort で即中断する
+        return Response.json({ ok: false, error: "invalid_auth" });
+      }) as typeof fetch,
+    });
+
+    expect(await client.postMessage({ channel: "C1", thread_ts: "10.0", text: "chunk1" })).toEqual({
+      channel: "C1",
+      ts: "10.1",
+    });
+    expect(ac.signal.aborted).toBe(true);
+    expect(await client.postMessage({ channel: "C1", thread_ts: "10.0", text: "chunk2" })).toEqual({
+      channel: "C1",
+      ts: "10.2",
+    });
+
+    const t0 = Date.now();
+    await expect(
+      client.postMessage({ channel: "C1", thread_ts: "10.0", text: "chunk3" }),
+    ).rejects.toMatchObject({ code: "aborted" });
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
   test("getThreadReplies は url / details / source_kind / alert_status / level を保持する", async () => {
     const srv = Bun.serve({
       port: 0,
