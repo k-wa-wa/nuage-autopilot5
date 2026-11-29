@@ -1,6 +1,10 @@
-import type { TokenProvider } from "./config.ts";
+import { type TokenProvider, TokenReadError, type TokenSource } from "./config.ts";
 import type { SlackThreadMessage } from "./prompt.ts";
 import type { BotIdentity, SlackEvent } from "./router.ts";
+
+export const DEFAULT_TOKEN_REFRESH_TIMEOUT_MS = 4 * 60 * 1000;
+export const DEFAULT_TOKEN_REFRESH_INITIAL_DELAY_MS = 1000;
+export const DEFAULT_TOKEN_REFRESH_MAX_DELAY_MS = 10_000;
 
 const FATAL_SLACK_ERRORS = new Set([
   "invalid_auth",
@@ -28,16 +32,51 @@ export class SlackApiError extends Error {
   }
 }
 
+export interface SlackTokenChannel {
+  kind: "file" | "env";
+  getToken: TokenProvider;
+}
+
+export interface WithFreshTokenOptions {
+  method?: string;
+  timeoutMs?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  onRetry?: (info: { code: string; attempt: number; delayMs: number; error: unknown }) => void;
+}
+
 export interface SlackWebClientOptions {
   apiBaseUrl: string;
   botToken: string | TokenProvider;
   appToken: string | TokenProvider;
+  botTokenSource?: TokenSource;
+  appTokenSource?: TokenSource;
   fetchFn?: typeof fetch;
   requestTimeoutMs?: number;
+  tokenRefreshTimeoutMs?: number;
+  tokenRefreshInitialDelayMs?: number;
+  tokenRefreshMaxDelayMs?: number;
+  signal?: AbortSignal;
+  warn?: (msg: string) => void;
 }
 
-function toTokenProvider(tokenOrProvider: string | TokenProvider): TokenProvider {
-  return typeof tokenOrProvider === "function" ? tokenOrProvider : async () => tokenOrProvider;
+function toTokenChannel(
+  tokenOrProvider: string | TokenProvider,
+  explicitSource?: TokenSource,
+): SlackTokenChannel {
+  const getToken: TokenProvider =
+    typeof tokenOrProvider === "function" ? tokenOrProvider : async () => tokenOrProvider;
+  const kind: "file" | "env" =
+    explicitSource?.kind ??
+    (typeof tokenOrProvider === "function" ? (tokenOrProvider.kind ?? "env") : "env");
+  return { kind, getToken };
+}
+
+function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return AbortSignal.any([a, b]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -61,42 +100,128 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean
 }
 
 /**
+ * トークン取得と API 呼び出しを包み、ファイル由来トークンの切替直後の invalid_auth や
+ * 一時的な読み取り失敗（空ファイル・未生成）を一定時間バックオフ付きで再読込・再試行する。
+ */
+export async function withFreshToken<T>(
+  source: SlackTokenChannel,
+  call: (token: string) => Promise<T>,
+  opts: WithFreshTokenOptions = {},
+): Promise<T> {
+  const prefix = opts.method ? `${opts.method}: ` : "";
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TOKEN_REFRESH_TIMEOUT_MS;
+  const initialDelayMs = opts.initialDelayMs ?? DEFAULT_TOKEN_REFRESH_INITIAL_DELAY_MS;
+  const maxDelayMs = opts.maxDelayMs ?? DEFAULT_TOKEN_REFRESH_MAX_DELAY_MS;
+  const startedAt = Date.now();
+  let delayMs = initialDelayMs;
+  let attempt = 0;
+
+  while (true) {
+    if (opts.signal?.aborted) {
+      throw new SlackApiError(`${prefix}停止要求により処理を中断した`, {
+        code: "aborted",
+        retryable: false,
+      });
+    }
+
+    let token: string;
+    try {
+      token = (await source.getToken()).trim();
+      if (!token) {
+        throw new TokenReadError("トークンが空である", source.kind === "file");
+      }
+    } catch (e) {
+      const retryableRead =
+        source.kind === "file" && (e instanceof TokenReadError ? e.retryable : false);
+      const err = new SlackApiError(
+        `${prefix}トークン取得に失敗した (${e instanceof Error ? e.message : String(e)})`,
+        { code: "token_read_error", retryable: false },
+      );
+      if (!retryableRead) {
+        throw err;
+      }
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
+        throw err;
+      }
+      attempt++;
+      const waitMs = Math.min(delayMs, remaining);
+      opts.onRetry?.({ code: "token_read_error", attempt, delayMs: waitMs, error: err });
+      const ok = await sleepWithAbort(waitMs, opts.signal);
+      if (!ok) {
+        throw new SlackApiError(`${prefix}停止要求によりトークン再試行を中断した`, {
+          code: "aborted",
+          retryable: false,
+        });
+      }
+      delayMs = Math.min(Math.max(1, delayMs) * 2, maxDelayMs);
+      continue;
+    }
+
+    try {
+      return await call(token);
+    } catch (e) {
+      const isInvalidAuth = e instanceof SlackApiError && e.code === "invalid_auth";
+      if (source.kind !== "file" || !isInvalidAuth) {
+        throw e;
+      }
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
+        throw e;
+      }
+      attempt++;
+      const waitMs = Math.min(delayMs, remaining);
+      opts.onRetry?.({ code: "invalid_auth", attempt, delayMs: waitMs, error: e });
+      const ok = await sleepWithAbort(waitMs, opts.signal);
+      if (!ok) {
+        throw new SlackApiError(`${prefix}停止要求によりトークン再試行を中断した`, {
+          code: "aborted",
+          retryable: false,
+        });
+      }
+      delayMs = Math.min(Math.max(1, delayMs) * 2, maxDelayMs);
+    }
+  }
+}
+
+/**
  * Bun 標準の fetch を使った Slack App 互換 Web API クライアント。
  */
 export class SlackWebClient {
   readonly apiBaseUrl: string;
-  private readonly botTokenProvider: TokenProvider;
-  private readonly appTokenProvider: TokenProvider;
+  private readonly botTokenChannel: SlackTokenChannel;
+  private readonly appTokenChannel: SlackTokenChannel;
   private readonly fetchFn: typeof fetch;
   private readonly requestTimeoutMs: number;
+  private readonly tokenRefreshTimeoutMs: number;
+  private readonly tokenRefreshInitialDelayMs: number;
+  private readonly tokenRefreshMaxDelayMs: number;
+  private readonly signal?: AbortSignal;
+  private readonly warn?: (msg: string) => void;
 
   constructor(opts: SlackWebClientOptions) {
     this.apiBaseUrl = opts.apiBaseUrl.replace(/\/+$/, "");
-    this.botTokenProvider = toTokenProvider(opts.botToken);
-    this.appTokenProvider = toTokenProvider(opts.appToken);
+    this.botTokenChannel = toTokenChannel(opts.botToken, opts.botTokenSource);
+    this.appTokenChannel = toTokenChannel(opts.appToken, opts.appTokenSource);
     this.fetchFn = opts.fetchFn ?? fetch;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
+    this.tokenRefreshTimeoutMs = opts.tokenRefreshTimeoutMs ?? DEFAULT_TOKEN_REFRESH_TIMEOUT_MS;
+    this.tokenRefreshInitialDelayMs =
+      opts.tokenRefreshInitialDelayMs ?? DEFAULT_TOKEN_REFRESH_INITIAL_DELAY_MS;
+    this.tokenRefreshMaxDelayMs = opts.tokenRefreshMaxDelayMs ?? DEFAULT_TOKEN_REFRESH_MAX_DELAY_MS;
+    this.signal = opts.signal;
+    this.warn = opts.warn;
   }
 
-  private async callApi(
+  private async sendRequest(
     method: string,
-    getToken: TokenProvider,
-    body: Record<string, unknown> = {},
+    token: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    let token: string;
-    try {
-      token = (await getToken()).trim();
-      if (!token) {
-        throw new Error("トークンが空である");
-      }
-    } catch (e) {
-      throw new SlackApiError(
-        `${method}: トークン取得に失敗した (${e instanceof Error ? e.message : String(e)})`,
-        { code: "token_read_error", retryable: false },
-      );
-    }
-
     const url = `${this.apiBaseUrl}/${method}`;
+    const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
+    const requestSignal = combineAbortSignals(signal, timeoutSignal);
     let res: Response;
     try {
       res = await this.fetchFn(url, {
@@ -106,9 +231,15 @@ export class SlackWebClient {
           "Content-Type": "application/json; charset=utf-8",
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
+        signal: requestSignal,
       });
     } catch (e) {
+      if (signal?.aborted) {
+        throw new SlackApiError(`${method}: 停止要求により通信を中断した`, {
+          code: "aborted",
+          retryable: false,
+        });
+      }
       throw new SlackApiError(
         `${method}: 通信に失敗した (${e instanceof Error ? e.message : String(e)})`,
         { code: "network_error", retryable: true },
@@ -154,30 +285,63 @@ export class SlackWebClient {
     return data;
   }
 
+  private async callApi(
+    method: string,
+    tokenChannel: SlackTokenChannel,
+    body: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const mergedSignal = combineAbortSignals(this.signal, signal);
+    return await withFreshToken(
+      tokenChannel,
+      (token) => this.sendRequest(method, token, body, mergedSignal),
+      {
+        method,
+        timeoutMs: this.tokenRefreshTimeoutMs,
+        initialDelayMs: this.tokenRefreshInitialDelayMs,
+        maxDelayMs: this.tokenRefreshMaxDelayMs,
+        signal: mergedSignal,
+        onRetry: ({ code, attempt, delayMs }) => {
+          this.warn?.(
+            `${method}: ${code} のためトークンファイルを再読込し ${delayMs}ms 後に再試行する (attempt=${attempt})`,
+          );
+        },
+      },
+    );
+  }
+
   private async callWithRetry(
     method: string,
-    getToken: TokenProvider,
+    tokenChannel: SlackTokenChannel,
     body: Record<string, unknown>,
     maxRetries = 2,
     retryDelayMs = 500,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    const mergedSignal = combineAbortSignals(this.signal, signal);
     let lastError: unknown;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        return await this.callApi(method, getToken, body);
+        return await this.callApi(method, tokenChannel, body, signal);
       } catch (e) {
         lastError = e;
         if (!(e instanceof SlackApiError) || !e.retryable || attempt === maxRetries) {
           throw e;
         }
-        await Bun.sleep(retryDelayMs * 2 ** attempt);
+        const ok = await sleepWithAbort(retryDelayMs * 2 ** attempt, mergedSignal);
+        if (!ok) {
+          throw new SlackApiError(`${method}: 停止要求により再試行を中断した`, {
+            code: "aborted",
+            retryable: false,
+          });
+        }
       }
     }
     throw lastError;
   }
 
-  async authTest(): Promise<BotIdentity> {
-    const data = await this.callApi("auth.test", this.botTokenProvider);
+  async authTest(signal?: AbortSignal): Promise<BotIdentity> {
+    const data = await this.callApi("auth.test", this.botTokenChannel, {}, signal);
     if (typeof data.user_id !== "string" || !data.user_id) {
       throw new SlackApiError("auth.test: user_id が応答に含まれていない", {
         code: "invalid_response",
@@ -200,30 +364,31 @@ export class SlackWebClient {
       onRetry?: (err: unknown, delayMs: number) => void;
     } = {},
   ): Promise<BotIdentity> {
+    const mergedSignal = combineAbortSignals(this.signal, opts.signal);
     const initialDelayMs = opts.initialDelayMs ?? 1000;
     const maxDelayMs = opts.maxDelayMs ?? 30_000;
     let delayMs = initialDelayMs;
 
     while (true) {
-      if (opts.signal?.aborted) {
+      if (mergedSignal?.aborted) {
         throw new Error("auth.test 待機が中断された");
       }
       try {
-        return await this.authTest();
+        return await this.authTest(opts.signal);
       } catch (e) {
         if (e instanceof SlackApiError && !e.retryable) {
           throw e;
         }
         opts.onRetry?.(e, delayMs);
-        const ok = await sleepWithAbort(delayMs, opts.signal);
+        const ok = await sleepWithAbort(delayMs, mergedSignal);
         if (!ok) throw new Error("auth.test 待機が中断された");
         delayMs = Math.min(delayMs * 2, maxDelayMs);
       }
     }
   }
 
-  async openSocketConnection(): Promise<string> {
-    const data = await this.callApi("apps.connections.open", this.appTokenProvider);
+  async openSocketConnection(signal?: AbortSignal): Promise<string> {
+    const data = await this.callApi("apps.connections.open", this.appTokenChannel, {}, signal);
     if (typeof data.url !== "string" || !data.url) {
       throw new SlackApiError("apps.connections.open: url が応答に含まれていない", {
         code: "invalid_response",
@@ -255,14 +420,25 @@ export class SlackWebClient {
     return data.url;
   }
 
-  async getThreadReplies(channel: string, ts: string): Promise<SlackThreadMessage[]> {
+  async getThreadReplies(
+    channel: string,
+    ts: string,
+    signal?: AbortSignal,
+  ): Promise<SlackThreadMessage[]> {
     const messages: SlackThreadMessage[] = [];
     let cursor = "";
 
     for (let page = 0; page < 10; page++) {
       const body: Record<string, unknown> = { channel, ts, limit: 1000 };
       if (cursor) body.cursor = cursor;
-      const data = await this.callWithRetry("conversations.replies", this.botTokenProvider, body);
+      const data = await this.callWithRetry(
+        "conversations.replies",
+        this.botTokenChannel,
+        body,
+        2,
+        500,
+        signal,
+      );
       if (Array.isArray(data.messages)) {
         for (const item of data.messages) {
           if (isRecord(item) && typeof item.ts === "string") {
@@ -304,18 +480,22 @@ export class SlackWebClient {
     return messages;
   }
 
-  async postMessage(params: {
-    channel: string;
-    thread_ts?: string;
-    text: string;
-  }): Promise<{ channel: string; ts: string }> {
+  async postMessage(
+    params: {
+      channel: string;
+      thread_ts?: string;
+      text: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ channel: string; ts: string }> {
     const body: Record<string, unknown> = {
       channel: params.channel,
       text: params.text,
     };
     if (params.thread_ts) body.thread_ts = params.thread_ts;
     // chat.postMessage は副作用があり冪等キーが無いため、通信エラー時の自動再送による重複投稿を防ぐ。
-    const data = await this.callApi("chat.postMessage", this.botTokenProvider, body);
+    // ただし invalid_auth / 一時的トークン読込エラーはサーバーに保存されないため withFreshToken 内で再試行される。
+    const data = await this.callApi("chat.postMessage", this.botTokenChannel, body, signal);
     return {
       channel: typeof data.channel === "string" ? data.channel : params.channel,
       ts: typeof data.ts === "string" ? data.ts : "",
@@ -401,8 +581,11 @@ export class SocketModeClient {
     while (!this.stopped) {
       let wsUrl: string;
       try {
-        wsUrl = await this.client.openSocketConnection();
+        wsUrl = await this.client.openSocketConnection(this.stopController.signal);
       } catch (e) {
+        if (this.stopped || (e instanceof SlackApiError && e.code === "aborted")) {
+          break;
+        }
         if (e instanceof SlackApiError && !e.retryable) {
           throw e;
         }

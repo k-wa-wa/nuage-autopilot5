@@ -18,7 +18,7 @@ export interface BotIdentity {
   userName: string | null;
 }
 
-export type TriggerKind = "app_mention" | "thread_reply";
+export type TriggerKind = "app_mention";
 
 export interface RouteDecision {
   kind: TriggerKind;
@@ -30,7 +30,6 @@ export interface RouteDecision {
 
 export interface RouteContext {
   identity: BotIdentity;
-  isParticipatingThread: (channel: string, threadTs: string) => boolean;
   hasProcessedMessage?: (channel: string, threadTs: string, messageTs: string) => boolean;
 }
 
@@ -56,24 +55,7 @@ export const appMentionRule: RouteRule = (event) => {
   };
 };
 
-export const participatingThreadReplyRule: RouteRule = (event, ctx) => {
-  if (event.type !== "message") return null;
-  if (!event.channel || !event.ts) return null;
-  const threadTs = resolveThreadTs(event);
-  if (!ctx.isParticipatingThread(event.channel, threadTs)) return null;
-  return {
-    kind: "thread_reply",
-    channel: event.channel,
-    threadTs,
-    messageTs: event.ts,
-    event,
-  };
-};
-
-export const DEFAULT_ROUTE_RULES: readonly RouteRule[] = [
-  appMentionRule,
-  participatingThreadReplyRule,
-];
+export const DEFAULT_ROUTE_RULES: readonly RouteRule[] = [appMentionRule];
 
 export interface EventRouterOptions {
   rules?: readonly RouteRule[];

@@ -20,9 +20,21 @@ export interface SlackBotConfig {
   concurrency: number;
 }
 
-export type TokenProvider = () => Promise<string>;
+export type TokenProvider = (() => Promise<string>) & {
+  readonly kind?: "file" | "env";
+};
 
 export type TokenSource = { kind: "file"; path: string } | { kind: "env"; value: string };
+
+export class TokenReadError extends Error {
+  readonly retryable: boolean;
+
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = "TokenReadError";
+    this.retryable = retryable;
+  }
+}
 
 export interface SlackRuntimeEnv {
   apiBaseUrl: string;
@@ -223,12 +235,16 @@ const NON_RETRYABLE_FS_CODES = new Set(["EACCES", "EPERM", "EISDIR", "ENOTDIR", 
 /** 静的トークン文字列を返す TokenProvider を生成する。 */
 export function createStaticTokenProvider(token: string): TokenProvider {
   const trimmed = token.trim();
-  return async () => {
-    if (!trimmed) {
-      throw new Error("トークンが空である");
-    }
-    return trimmed;
-  };
+  const provider: TokenProvider = Object.assign(
+    async () => {
+      if (!trimmed) {
+        throw new TokenReadError("トークンが空である", false);
+      }
+      return trimmed;
+    },
+    { kind: "env" as const },
+  );
+  return provider;
 }
 
 /**
@@ -238,33 +254,43 @@ export function createStaticTokenProvider(token: string): TokenProvider {
 export function createFileTokenProvider(opts: FileTokenProviderOptions): TokenProvider {
   const maxRetries = opts.maxRetries ?? 5;
   const retryDelayMs = opts.retryDelayMs ?? 30;
-  return async () => {
-    let lastReason = "ファイルが空である";
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const raw = await readFile(opts.filePath, "utf8");
-        const trimmed = raw.trim();
-        if (trimmed.length > 0) {
-          return trimmed;
+  const provider: TokenProvider = Object.assign(
+    async () => {
+      let lastReason = "ファイルが空である";
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const raw = await readFile(opts.filePath, "utf8");
+          const trimmed = raw.trim();
+          if (trimmed.length > 0) {
+            return trimmed;
+          }
+          lastReason = "ファイルが空である";
+        } catch (e) {
+          const code =
+            typeof e === "object" && e !== null && "code" in e
+              ? String((e as { code?: unknown }).code)
+              : "";
+          const msg = e instanceof Error ? e.message : String(e);
+          if (NON_RETRYABLE_FS_CODES.has(code)) {
+            throw new TokenReadError(
+              `${opts.label} (${opts.filePath}) を読み込めない: ${msg}`,
+              false,
+            );
+          }
+          lastReason = msg;
         }
-        lastReason = "ファイルが空である";
-      } catch (e) {
-        const code =
-          typeof e === "object" && e !== null && "code" in e
-            ? String((e as { code?: unknown }).code)
-            : "";
-        const msg = e instanceof Error ? e.message : String(e);
-        if (NON_RETRYABLE_FS_CODES.has(code)) {
-          throw new Error(`${opts.label} (${opts.filePath}) を読み込めない: ${msg}`);
+        if (attempt < maxRetries && retryDelayMs > 0) {
+          await Bun.sleep(retryDelayMs);
         }
-        lastReason = msg;
       }
-      if (attempt < maxRetries && retryDelayMs > 0) {
-        await Bun.sleep(retryDelayMs);
-      }
-    }
-    throw new Error(`${opts.label} (${opts.filePath}) を読み込めない: ${lastReason}`);
-  };
+      throw new TokenReadError(
+        `${opts.label} (${opts.filePath}) を読み込めない: ${lastReason}`,
+        true,
+      );
+    },
+    { kind: "file" as const },
+  );
+  return provider;
 }
 
 function resolveTokenChannel(opts: {

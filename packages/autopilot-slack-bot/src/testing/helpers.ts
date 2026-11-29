@@ -136,6 +136,7 @@ export function createMockSlackServer(opts: {
   repliesDelayMs?: number;
   failPostOnCall?: number;
   onRepliesCalled?: () => void;
+  authorizeRequest?: (method: string, authorization: string | null) => boolean;
   threads?: Record<string, Array<Record<string, unknown>>>;
 }) {
   const botUserId = opts.botUserId ?? "U_CUSTOM_BOT";
@@ -163,8 +164,13 @@ export function createMockSlackServer(opts: {
         return new Response("not found", { status: 404 });
       }
       const method = url.pathname.slice("/slack/api/".length);
-      apiAuthHeaders.push({ method, authorization: req.headers.get("authorization") });
+      const authorization = req.headers.get("authorization");
+      apiAuthHeaders.push({ method, authorization });
       const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+
+      if (opts.authorizeRequest && !opts.authorizeRequest(method, authorization)) {
+        return Response.json({ ok: false, error: "invalid_auth" }, { status: 401 });
+      }
 
       if (method === "auth.test") {
         if (authFailuresRemaining > 0) {

@@ -164,25 +164,47 @@ describe("autopilot-slack-bot E2E", () => {
     });
     expect(mock.repliesCalls).toEqual([{ channel: "C_OPS", ts: "100.1" }]);
 
+    // 参加済みスレッド内であっても、メンション無しの人間どうしの投稿や別 bot 宛て投稿は無視する
     mock.emitEvent({
       type: "message",
       channel: "C_OPS",
       user: "U_ALICE",
+      ts: "100.25",
+      thread_ts: "100.1",
+      text: "関連 PR も後で見ようね",
+    });
+    mock.emitEvent({
+      type: "message",
+      channel: "C_OPS",
+      user: "U_ALICE",
+      ts: "100.26",
+      thread_ts: "100.1",
+      text: "<@U_ECHO_BOT> ping",
+    });
+    await Bun.sleep(60);
+    expect(mock.posted).toHaveLength(1);
+    expect(w.readCalls()).toHaveLength(1);
+
+    // 同じスレッドで @bot メンションされたときだけ resume で会話を継続する
+    mock.emitEvent({
+      type: "app_mention",
+      channel: "C_OPS",
+      user: "U_ALICE",
       ts: "100.3",
       thread_ts: "100.1",
-      text: "関連 PR も見て",
+      text: "<@U_DYN_BOT> 関連 PR も見て",
     });
 
     await waitFor(() => mock.posted.length === 2);
     expect(mock.posted[1]!.text).toBe("追加確認完了");
 
     mock.emitEvent({
-      type: "message",
+      type: "app_mention",
       channel: "C_OPS",
       user: "U_ALICE",
       ts: "100.4",
       thread_ts: "100.1",
-      text: "最後に要約して",
+      text: "<@U_DYN_BOT> 最後に要約して",
     });
 
     await waitFor(() => mock.posted.length === 3);
@@ -331,12 +353,12 @@ describe("autopilot-slack-bot E2E", () => {
       "3": { code: 0, stdout: "should not run" },
     });
     mock.emitEvent({
-      type: "message",
+      type: "app_mention",
       channel: "C1",
       user: "U1",
       ts: "100.2",
       thread_ts: "100.1",
-      text: "follow up 1",
+      text: "<@U_CUSTOM_BOT> follow up 1",
     });
     await waitFor(() => mock.posted.length === 2);
     expect(mock.posted[1]!.text).toContain("[エラー]");
@@ -348,12 +370,12 @@ describe("autopilot-slack-bot E2E", () => {
       "4": { code: 0, stdout: "should not run" },
     });
     mock.emitEvent({
-      type: "message",
+      type: "app_mention",
       channel: "C1",
       user: "U1",
       ts: "100.3",
       thread_ts: "100.1",
-      text: "follow up 2",
+      text: "<@U_CUSTOM_BOT> follow up 2",
     });
     await waitFor(() => mock.posted.length === 3);
     expect(mock.posted[2]!.text).toContain("[エラー]");

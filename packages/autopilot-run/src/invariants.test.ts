@@ -80,6 +80,16 @@ describe("責務が 1 箇所に閉じている", () => {
     const pipeline = sources.find((s) => s.name === "pipeline.ts")!.text;
     expect(pipeline).not.toMatch(/from "node:|from "\.\/exec\.ts"|from "\.\/state\.ts"|Bun\./);
   });
+
+  test("autopilot-slack-bot: すべての Slack API 呼び出しが withFreshToken を通り、既定トリガーは app_mention のみ", () => {
+    const slack = slackBotSources.find((s) => s.name === "slack.ts")!.text;
+    const router = slackBotSources.find((s) => s.name === "router.ts")!.text;
+    expect(slack).toContain("export async function withFreshToken");
+    expect(slack.match(/this\.fetchFn\(/g)?.length).toBe(1);
+    expect(slack.match(/withFreshToken\(/g)?.length).toBe(1);
+    expect(router).not.toContain("participatingThreadReplyRule");
+    expect(router).toContain("DEFAULT_ROUTE_RULES: readonly RouteRule[] = [appMentionRule]");
+  });
 });
 
 describe("禁止事項はすべての自律ターンに届く", () => {

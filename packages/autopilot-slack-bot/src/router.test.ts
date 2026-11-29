@@ -13,17 +13,16 @@ const identity: BotIdentity = {
   userName: "autopilot-bot",
 };
 
-function makeCtx(participating: Set<string>): RouteContext {
+function makeCtx(): RouteContext {
   return {
     identity,
-    isParticipatingThread: (ch, ts) => participating.has(`${ch}:${ts}`),
   };
 }
 
 describe("EventRouter", () => {
   test("app_mention は親投稿・スレッド内どちらも対象にする", () => {
     const router = new EventRouter();
-    const ctx = makeCtx(new Set());
+    const ctx = makeCtx();
 
     const parent = router.route(
       { type: "app_mention", channel: "C01", user: "U_HUMAN", ts: "100.1", text: "<@U_BOT> hi" },
@@ -55,10 +54,24 @@ describe("EventRouter", () => {
     });
   });
 
-  test("参加済みスレッドへの人間からの後続返信はメンション無しでも拾う", () => {
+  test("参加済みスレッドであってもメンション無し message や別 bot 宛て投稿には反応しない", () => {
     const router = new EventRouter();
-    const ctx = makeCtx(new Set(["C01:100.1"]));
+    const ctx = makeCtx();
 
+    expect(
+      router.route(
+        {
+          type: "app_mention",
+          channel: "C01",
+          user: "U_HUMAN",
+          ts: "100.1",
+          text: "<@U_BOT_DYNAMIC> 調べて",
+        },
+        ctx,
+      )?.kind,
+    ).toBe("app_mention");
+
+    // 同じスレッドでのメンション無し人間投稿は無視する
     expect(
       router.route(
         {
@@ -71,14 +84,24 @@ describe("EventRouter", () => {
         },
         ctx,
       ),
-    ).toMatchObject({
-      kind: "thread_reply",
-      channel: "C01",
-      threadTs: "100.1",
-      messageTs: "100.3",
-    });
+    ).toBeNull();
 
-    // 未参加スレッドの通常メッセージは無視する
+    // 同じスレッドで別 bot に宛てた通常メッセージも無視する
+    expect(
+      router.route(
+        {
+          type: "message",
+          channel: "C01",
+          user: "U_HUMAN",
+          ts: "100.4",
+          thread_ts: "100.1",
+          text: "<@U_ECHO_BOT> echoして",
+        },
+        ctx,
+      ),
+    ).toBeNull();
+
+    // 未参加スレッドの通常メッセージも無視する
     expect(
       router.route(
         {
@@ -96,7 +119,7 @@ describe("EventRouter", () => {
 
   test("自分自身・他の bot・subtype 付きメッセージには反応しない", () => {
     const router = new EventRouter();
-    const ctx = makeCtx(new Set(["C01:100.1"]));
+    const ctx = makeCtx();
 
     expect(
       router.route(
@@ -154,11 +177,11 @@ describe("EventRouter", () => {
     ).toBeNull();
   });
 
-  test("同一 ts で message と app_mention が両方来ても配信順に関わらず 1 回だけ処理する", () => {
+  test("同一 ts で message と app_mention が両方来ても配信順に関わらず app_mention のみ 1 回処理する", () => {
     const router = new EventRouter();
+    const ctx = makeCtx();
 
-    // 1. 未参加スレッドで message -> app_mention の順（monitoring-pwa hub.go と同順）
-    const ctxUnjoined = makeCtx(new Set());
+    // 1. 親投稿で message -> app_mention の順（monitoring-pwa hub.go と同順）
     const evMsg = {
       type: "message",
       channel: "C01",
@@ -167,14 +190,13 @@ describe("EventRouter", () => {
       text: "<@U_BOT_DYNAMIC> 調べて",
     };
     const evMention = { ...evMsg, type: "app_mention" };
-    expect(router.route(evMsg, ctxUnjoined)).toBeNull();
-    expect(router.route(evMention, ctxUnjoined)?.kind).toBe("app_mention");
+    expect(router.route(evMsg, ctx)).toBeNull();
+    expect(router.route(evMention, ctx)?.kind).toBe("app_mention");
     // 再送は重複排除される
-    expect(router.route(evMention, ctxUnjoined)).toBeNull();
+    expect(router.route(evMention, ctx)).toBeNull();
 
-    // 2. 参加済みスレッドで message -> app_mention の順
-    const ctxJoined = makeCtx(new Set(["C01:400.1"]));
-    const evJoinedMsg = {
+    // 2. スレッド内で message -> app_mention の順
+    const evThreadMsg = {
       type: "message",
       channel: "C01",
       user: "U_HUMAN",
@@ -182,9 +204,10 @@ describe("EventRouter", () => {
       thread_ts: "400.1",
       text: "<@U_BOT_DYNAMIC> 追加確認",
     };
-    const evJoinedMention = { ...evJoinedMsg, type: "app_mention" };
-    expect(router.route(evJoinedMsg, ctxJoined)?.kind).toBe("thread_reply");
-    expect(router.route(evJoinedMention, ctxJoined)).toBeNull();
+    const evThreadMention = { ...evThreadMsg, type: "app_mention" };
+    expect(router.route(evThreadMsg, ctx)).toBeNull();
+    expect(router.route(evThreadMention, ctx)?.kind).toBe("app_mention");
+    expect(router.route(evThreadMention, ctx)).toBeNull();
 
     // 3. app_mention -> message の順
     const evReverseMention = {
@@ -196,8 +219,8 @@ describe("EventRouter", () => {
       text: "<@U_BOT_DYNAMIC> もう一度",
     };
     const evReverseMsg = { ...evReverseMention, type: "message" };
-    expect(router.route(evReverseMention, ctxJoined)?.kind).toBe("app_mention");
-    expect(router.route(evReverseMsg, ctxJoined)).toBeNull();
+    expect(router.route(evReverseMention, ctx)?.kind).toBe("app_mention");
+    expect(router.route(evReverseMsg, ctx)).toBeNull();
   });
 
   test("拡張ルールを差し込むことで将来の自動発火へ広げられる", () => {
@@ -209,7 +232,7 @@ describe("EventRouter", () => {
         ev.ts
       ) {
         return {
-          kind: "thread_reply",
+          kind: "app_mention",
           channel: ev.channel,
           threadTs: ev.thread_ts || ev.ts,
           messageTs: ev.ts,
@@ -227,7 +250,7 @@ describe("EventRouter", () => {
         ts: "500.1",
         text: "[firing] HighMemory",
       },
-      makeCtx(new Set()),
+      makeCtx(),
     );
     expect(res?.messageTs).toBe("500.1");
   });
@@ -236,7 +259,6 @@ describe("EventRouter", () => {
     const router = new EventRouter();
     const ctx: RouteContext = {
       identity,
-      isParticipatingThread: () => true,
       hasProcessedMessage: (_ch, threadTs, msgTs) => threadTs === "100.1" && msgTs === "100.2",
     };
 
@@ -257,12 +279,12 @@ describe("EventRouter", () => {
     expect(
       router.route(
         {
-          type: "message",
+          type: "app_mention",
           channel: "C01",
           user: "U_HUMAN",
           ts: "100.3",
           thread_ts: "100.1",
-          text: "未処理の返信",
+          text: "<@U_BOT_DYNAMIC> 未処理の返信",
         },
         ctx,
       )?.messageTs,

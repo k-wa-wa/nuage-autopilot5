@@ -184,6 +184,9 @@ export interface RunSlackBotOptions {
   minStableConnectionMs?: number;
   authRetryInitialMs?: number;
   authRetryMaxMs?: number;
+  tokenRefreshTimeoutMs?: number;
+  tokenRefreshInitialDelayMs?: number;
+  tokenRefreshMaxDelayMs?: number;
 }
 
 /**
@@ -227,17 +230,24 @@ export async function runSlackBot(opts: RunSlackBotOptions): Promise<number> {
   }
   mkdirSync(workdir, { recursive: true });
 
+  const shutdownController = new AbortController();
   const slackClient = new SlackWebClient({
     apiBaseUrl: runtimeEnv.apiBaseUrl,
     botToken: runtimeEnv.botToken,
     appToken: runtimeEnv.appToken,
+    botTokenSource: runtimeEnv.botTokenSource,
+    appTokenSource: runtimeEnv.appTokenSource,
+    tokenRefreshTimeoutMs: opts.tokenRefreshTimeoutMs,
+    tokenRefreshInitialDelayMs: opts.tokenRefreshInitialDelayMs,
+    tokenRefreshMaxDelayMs: opts.tokenRefreshMaxDelayMs,
+    signal: shutdownController.signal,
+    warn,
   });
   const sessionStore = new ThreadSessionStore(stateDir, config.name);
   const fallbackSessions = new Map<string, ThreadSessionState>();
   const router = new EventRouter();
   const queue = new ThreadQueue(config.concurrency);
 
-  const shutdownController = new AbortController();
   let socketClient: SocketModeClient | null = null;
 
   const onSignal = (sig: NodeJS.Signals) => {
@@ -648,14 +658,6 @@ export async function runSlackBot(opts: RunSlackBotOptions): Promise<number> {
     const onEvent = (event: SlackEvent) => {
       const decision = router.route(event, {
         identity,
-        isParticipatingThread: (ch, ts) => {
-          const k = threadKey(ch, ts);
-          return (
-            Boolean(fallbackSessions.get(k)?.participated) ||
-            sessionStore.hasParticipated(ch, ts) ||
-            queue.hasPendingOrActive(k)
-          );
-        },
         hasProcessedMessage: (ch, ts, messageTs) => {
           const k = threadKey(ch, ts);
           const state = fallbackSessions.get(k) ?? sessionStore.get(ch, ts);

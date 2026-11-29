@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { createFileTokenProvider } from "./config.ts";
-import { SlackApiError, SlackWebClient, SocketModeClient } from "./slack.ts";
+import { createFileTokenProvider, createStaticTokenProvider } from "./config.ts";
+import { SlackApiError, SlackWebClient, SocketModeClient, withFreshToken } from "./slack.ts";
 
 let servers: Array<{ stop: (closeActive?: boolean) => void }> = [];
 let tempDirs: string[] = [];
@@ -125,21 +125,296 @@ describe("SlackWebClient", () => {
       { path: "/slack/api/apps.connections.open", auth: "Bearer app-jwt-v2" },
     ]);
 
-    // 空ファイルになった場合は retryable: false の SlackApiError で即座に失敗する
+    // 恒久的に空ファイルになった場合は打ち切り時間後にエラーとなる（ディレクトリ等の恒久エラーは即失敗）
     writeFileSync(botFile, "");
     const brokenClient = new SlackWebClient({
       apiBaseUrl: `http://127.0.0.1:${srv.port}/slack/api`,
       botToken: createFileTokenProvider({
         label: "SLACK_BOT_TOKEN_FILE",
         filePath: botFile,
-        maxRetries: 1,
-        retryDelayMs: 5,
+        maxRetries: 0,
+        retryDelayMs: 0,
       }),
       appToken: "app",
+      tokenRefreshTimeoutMs: 40,
+      tokenRefreshInitialDelayMs: 10,
+      tokenRefreshMaxDelayMs: 10,
     });
     await expect(brokenClient.waitForAuthTest({ initialDelayMs: 10 })).rejects.toThrow(
       /トークン取得に失敗した/,
     );
+
+    const dirClient = new SlackWebClient({
+      apiBaseUrl: `http://127.0.0.1:${srv.port}/slack/api`,
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: dir,
+      }),
+      appToken: "app",
+      tokenRefreshTimeoutMs: 60_000,
+    });
+    const t0 = Date.now();
+    await expect(dirClient.authTest()).rejects.toMatchObject({ code: "token_read_error" });
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  test("ファイルトークン時の invalid_auth でファイルを読み直して 4 API すべてが成功する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-slack-refresh-"));
+    tempDirs.push(dir);
+    const botFile = join(dir, "bot.jwt");
+    const appFile = join(dir, "app.jwt");
+    writeFileSync(botFile, "bot-old\n");
+    writeFileSync(appFile, "app-old\n");
+
+    const attempts: Record<string, string[]> = {
+      "auth.test": [],
+      "apps.connections.open": [],
+      "conversations.replies": [],
+      "chat.postMessage": [],
+    };
+
+    let port = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const method = new URL(req.url).pathname.slice("/slack/api/".length);
+        const auth = req.headers.get("authorization") ?? "";
+        attempts[method]?.push(auth);
+
+        if (method === "auth.test") {
+          if (auth === "Bearer bot-old") {
+            writeFileSync(botFile, "bot-fresh-1\n");
+            return Response.json({ ok: false, error: "invalid_auth" });
+          }
+          if (auth === "Bearer bot-fresh-1") {
+            return Response.json({ ok: true, user_id: "U_1", bot_id: "B_1", user: "bot" });
+          }
+        }
+        if (method === "apps.connections.open") {
+          if (auth === "Bearer app-old") {
+            writeFileSync(appFile, "app-fresh-1\n");
+            return Response.json({ ok: false, error: "invalid_auth" }, { status: 401 });
+          }
+          if (auth === "Bearer app-fresh-1") {
+            return Response.json({ ok: true, url: `ws://127.0.0.1:${port}/slack/socket` });
+          }
+        }
+        if (method === "conversations.replies") {
+          if (auth === "Bearer bot-fresh-1") {
+            writeFileSync(botFile, "bot-fresh-2\n");
+            return Response.json({ ok: false, error: "invalid_auth" });
+          }
+          if (auth === "Bearer bot-fresh-2") {
+            return Response.json({
+              ok: true,
+              has_more: false,
+              messages: [{ ts: "10.1", user: "U1", text: "hi" }],
+            });
+          }
+        }
+        if (method === "chat.postMessage") {
+          if (auth === "Bearer bot-fresh-2") {
+            writeFileSync(botFile, "bot-fresh-3\n");
+            return Response.json({ ok: false, error: "invalid_auth" }, { status: 401 });
+          }
+          if (auth === "Bearer bot-fresh-3") {
+            return Response.json({ ok: true, channel: "C1", ts: "10.2" });
+          }
+        }
+        return Response.json({ ok: false, error: "unexpected_auth" }, { status: 401 });
+      },
+    });
+    port = srv.port ?? 0;
+    servers.push(srv);
+
+    const client = new SlackWebClient({
+      apiBaseUrl: `http://127.0.0.1:${srv.port}/slack/api`,
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: createFileTokenProvider({
+        label: "SLACK_APP_TOKEN_FILE",
+        filePath: appFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      tokenRefreshTimeoutMs: 2000,
+      tokenRefreshInitialDelayMs: 10,
+      tokenRefreshMaxDelayMs: 20,
+    });
+
+    const id = await client.authTest();
+    expect(id.userId).toBe("U_1");
+
+    const wsUrl = await client.openSocketConnection();
+    expect(wsUrl).toBe(`ws://127.0.0.1:${port}/slack/socket`);
+
+    const replies = await client.getThreadReplies("C1", "10.1");
+    expect(replies).toHaveLength(1);
+
+    const posted = await client.postMessage({ channel: "C1", thread_ts: "10.1", text: "ok" });
+    expect(posted).toEqual({ channel: "C1", ts: "10.2" });
+
+    expect(attempts["auth.test"]).toEqual(["Bearer bot-old", "Bearer bot-fresh-1"]);
+    expect(attempts["apps.connections.open"]).toEqual(["Bearer app-old", "Bearer app-fresh-1"]);
+    expect(attempts["conversations.replies"]).toEqual(["Bearer bot-fresh-1", "Bearer bot-fresh-2"]);
+    expect(attempts["chat.postMessage"]).toEqual(["Bearer bot-fresh-2", "Bearer bot-fresh-3"]);
+  });
+
+  test("ファイルトークンの一時的未生成・空ファイルから回復し、タイムアウトで打ち切る", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-slack-missing-"));
+    tempDirs.push(dir);
+    const botFile = join(dir, "bot.jwt");
+    // 最初はファイルが存在しない（ENOENT）
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const auth = req.headers.get("authorization");
+        if (auth === "Bearer recovered-jwt") {
+          return Response.json({ ok: true, user_id: "U_REC", bot_id: "B_REC", user: "rec" });
+        }
+        return Response.json({ ok: false, error: "invalid_auth" });
+      },
+    });
+    servers.push(srv);
+
+    const client = new SlackWebClient({
+      apiBaseUrl: `http://127.0.0.1:${srv.port}/slack/api`,
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: "app",
+      tokenRefreshTimeoutMs: 1000,
+      tokenRefreshInitialDelayMs: 15,
+      tokenRefreshMaxDelayMs: 30,
+    });
+
+    setTimeout(() => {
+      writeFileSync(botFile, "recovered-jwt\n");
+    }, 45);
+    expect((await client.authTest()).userId).toBe("U_REC");
+
+    // ずっと invalid_auth が返る場合は tokenRefreshTimeoutMs で打ち切る
+    let invalidAuthAttempts = 0;
+    const alwaysFailClient = new SlackWebClient({
+      apiBaseUrl: `http://127.0.0.1:${srv.port}/slack/api`,
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: "app",
+      tokenRefreshTimeoutMs: 60,
+      tokenRefreshInitialDelayMs: 15,
+      tokenRefreshMaxDelayMs: 15,
+      fetchFn: (async (_input: string | URL | Request) => {
+        invalidAuthAttempts++;
+        return Response.json({ ok: false, error: "invalid_auth" });
+      }) as typeof fetch,
+    });
+
+    await expect(alwaysFailClient.authTest()).rejects.toMatchObject({
+      code: "invalid_auth",
+      retryable: false,
+    });
+    expect(invalidAuthAttempts).toBeGreaterThanOrEqual(2);
+  });
+
+  test("withFreshToken は AbortSignal による停止要求時に即座に中断する", async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    setTimeout(() => ac.abort(), 30);
+
+    const started = Date.now();
+    await expect(
+      withFreshToken(
+        { kind: "file", getToken: async () => "stale-jwt" },
+        async () => {
+          calls++;
+          throw new SlackApiError("invalid_auth", { code: "invalid_auth", retryable: false });
+        },
+        {
+          method: "auth.test",
+          timeoutMs: 60_000,
+          initialDelayMs: 10_000,
+          maxDelayMs: 10_000,
+          signal: ac.signal,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "aborted", retryable: false });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(calls).toBe(1);
+  });
+
+  test("静的トークン (kind === env) のときは invalid_auth をリトライせず即エラーにする", async () => {
+    const calls: string[] = [];
+    const client = new SlackWebClient({
+      apiBaseUrl: "http://127.0.0.1:9999/slack/api",
+      botToken: createStaticTokenProvider("static-bot"),
+      appToken: "static-app",
+      tokenRefreshTimeoutMs: 5000,
+      tokenRefreshInitialDelayMs: 10,
+      fetchFn: (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        calls.push(url.split("/").at(-1) ?? "");
+        return Response.json({ ok: false, error: "invalid_auth" });
+      }) as typeof fetch,
+    });
+
+    await expect(client.authTest()).rejects.toMatchObject({ code: "invalid_auth" });
+    await expect(client.openSocketConnection()).rejects.toMatchObject({ code: "invalid_auth" });
+    await expect(client.getThreadReplies("C1", "10.1")).rejects.toMatchObject({
+      code: "invalid_auth",
+    });
+    await expect(
+      client.postMessage({ channel: "C1", thread_ts: "10.1", text: "hi" }),
+    ).rejects.toMatchObject({ code: "invalid_auth" });
+
+    expect(calls).toEqual([
+      "auth.test",
+      "apps.connections.open",
+      "conversations.replies",
+      "chat.postMessage",
+    ]);
+  });
+
+  test("chat.postMessage は HTTP 500 では再送せず、ファイル由来 invalid_auth のみ再試行する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-slack-post-"));
+    tempDirs.push(dir);
+    const botFile = join(dir, "bot.jwt");
+    writeFileSync(botFile, "old-jwt\n");
+
+    let postCalls = 0;
+    const client = new SlackWebClient({
+      apiBaseUrl: "https://monitoring.wpcapp.net/slack/api",
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: "app",
+      tokenRefreshTimeoutMs: 1000,
+      tokenRefreshInitialDelayMs: 10,
+      fetchFn: (async (_input: string | URL | Request) => {
+        postCalls++;
+        return Response.json({ ok: false, error: "internal_error" }, { status: 500 });
+      }) as typeof fetch,
+    });
+
+    await expect(
+      client.postMessage({ channel: "C1", thread_ts: "10.1", text: "500 no retry" }),
+    ).rejects.toMatchObject({ status: 500 });
+    expect(postCalls).toBe(1);
   });
 
   test("getThreadReplies は url / details / source_kind / alert_status / level を保持する", async () => {

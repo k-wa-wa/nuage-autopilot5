@@ -286,14 +286,14 @@ describe("autopilot-slack-bot regressions", () => {
     await Bun.sleep(100);
     expect(mock.posted).toEqual([{ channel: "C1", thread_ts: "100.1", text: "一次調査の結果" }]);
 
-    // save 失敗後もメモリ上の参加状態・セッションを保持しており、人間の後続返信で resume できる
+    // save 失敗後もメモリ上のセッションを保持しており、後続の app_mention で resume できる
     mock.emitEvent({
-      type: "message",
+      type: "app_mention",
       channel: "C1",
       user: "U1",
       ts: "100.2",
       thread_ts: "100.1",
-      text: "続けて確認して",
+      text: "<@U_CUSTOM_BOT> 続けて確認して",
     });
 
     await waitFor(() => mock.posted.length === 2);
@@ -451,12 +451,12 @@ describe("autopilot-slack-bot regressions", () => {
         "4": { code: 0, stdout: "B で引継完了" },
       });
       mock.emitEvent({
-        type: "message",
+        type: "app_mention",
         channel: "C1",
         user: "U1",
         ts: "100.2",
         thread_ts: "100.1",
-        text: "引き継いで",
+        text: "<@U_CUSTOM_BOT> 引き継いで",
       });
       await waitFor(() => mock.posted.length === 2);
       expect(mock.posted[1]!.text).toBe("B で引継完了");
@@ -465,12 +465,12 @@ describe("autopilot-slack-bot regressions", () => {
         "5": { code: 0, stdout: "B で継続完了" },
       });
       mock.emitEvent({
-        type: "message",
+        type: "app_mention",
         channel: "C1",
         user: "U1",
         ts: "100.3",
         thread_ts: "100.1",
-        text: "続き",
+        text: "<@U_CUSTOM_BOT> 続き",
       });
       await waitFor(() => mock.posted.length === 3);
       expect(mock.posted[2]!.text).toBe("B で継続完了");
@@ -580,12 +580,12 @@ process.exit(res.status ?? 1);
 
     // 未追跡ファイル内容を同サイズで上書き後に unavailable -> 切り替えない
     mock.emitEvent({
-      type: "message",
+      type: "app_mention",
       channel: "C1",
       user: "U1",
       ts: "100.2",
       thread_ts: "100.1",
-      text: "follow up",
+      text: "<@U_CUSTOM_BOT> follow up",
     });
     await waitFor(() => mock.posted.length === 2);
     expect(mock.posted[1]!.text).toContain("[エラー]");
@@ -655,6 +655,9 @@ process.exit(res.status ?? 1);
       maxBackoffMs: 50,
       authRetryInitialMs: 10,
       authRetryMaxMs: 20,
+      tokenRefreshTimeoutMs: 50,
+      tokenRefreshInitialDelayMs: 10,
+      tokenRefreshMaxDelayMs: 10,
     });
 
     await waitFor(() => mock.wsClients.size === 1);
@@ -776,14 +779,14 @@ process.exit(res.status ?? 1);
       await waitFor(() => mock.posted.length === 1);
       await Bun.sleep(80);
 
-      // メンションなしの続報でも参加済みスレッドとして処理される
+      // 1 通目送信時に sessionId が記録され、続報の app_mention で会話を継続できる
       mock.emitEvent({
-        type: "message",
+        type: "app_mention",
         channel: "C1",
         user: "U1",
         ts: "100.2",
         thread_ts: "100.1",
-        text: "続きも教えて",
+        text: "<@U_CUSTOM_BOT> 続きも教えて",
       });
 
       await waitFor(() => mock.posted.length === 2);
@@ -849,12 +852,12 @@ process.exit(res.status ?? 1);
         text: "<@U_CUSTOM_BOT> 初回",
       });
       mock.emitEvent({
-        type: "message",
+        type: "app_mention",
         channel: "C1",
         user: "U1",
         ts: "100.2",
         thread_ts: "100.1",
-        text: "追加確認",
+        text: "<@U_CUSTOM_BOT> 追加確認",
       });
       await waitFor(() => mock.posted.length === 2);
       expect(mock.posted[1]!.text).toBe("2回目応答");
@@ -865,6 +868,115 @@ process.exit(res.status ?? 1);
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       expect(await bot2).toBe(0);
+    }
+  });
+
+  test("署名鍵切替で古いファイルトークンが invalid_auth になっても再読込で復旧し停止も投稿欠落も起こさない", async () => {
+    const w = setupWorld(cleanups, {
+      claude: { code: 0, stdout: "鍵切替後の調査結果" },
+    });
+    const botFile = join(w.root, "bot.jwt");
+    const appFile = join(w.root, "app.jwt");
+    writeFileSync(botFile, "bot-stale-1\n");
+    writeFileSync(appFile, "app-stale-1\n");
+
+    const modelsFile = join(w.root, "models.yaml");
+    writeFileSync(modelsFile, "roles:\n  impl: [claude]\n");
+    process.env.AUTOPILOT_MODELS = modelsFile;
+
+    let validBotToken = "bot-valid-1";
+    let validAppToken = "app-valid-1";
+    let repliesRejectedOnce = false;
+    let postRejectedOnce = false;
+
+    const mock = createMockSlackServer({
+      authorizeRequest: (method, authorization) => {
+        if (method === "apps.connections.open") {
+          return authorization === `Bearer ${validAppToken}`;
+        }
+        if (method === "conversations.replies" && !repliesRejectedOnce) {
+          // 調査開始後に鍵が切り替わり、一時的に古い JWT になっている状況を作る
+          repliesRejectedOnce = true;
+          validBotToken = "bot-valid-2";
+          setTimeout(() => {
+            writeFileSync(botFile, "bot-valid-2\n");
+          }, 35);
+          return false;
+        }
+        if (method === "chat.postMessage" && !postRejectedOnce) {
+          // エージェント実行中にも再度鍵が切り替わった状況を作る
+          postRejectedOnce = true;
+          validBotToken = "bot-valid-3";
+          setTimeout(() => {
+            writeFileSync(botFile, "bot-valid-3\n");
+          }, 35);
+          return false;
+        }
+        return authorization === `Bearer ${validBotToken}`;
+      },
+    });
+    w.servers.push(mock.srv);
+    process.env.SLACK_API_BASE_URL = mock.baseUrl;
+    process.env.SLACK_BOT_TOKEN_FILE = botFile;
+    process.env.SLACK_APP_TOKEN_FILE = appFile;
+
+    // 起動時の auth.test と apps.connections.open も最初は古い JWT を拒否し、少し後に更新される
+    setTimeout(() => {
+      writeFileSync(botFile, "bot-valid-1\n");
+      writeFileSync(appFile, "app-valid-1\n");
+    }, 40);
+
+    const cfg = parseSlackBotConfig(
+      JSON.stringify({ name: "jwt-rotation-recovery-bot", soulFile: w.soul }),
+    );
+    const botPromise = runSlackBot({
+      config: cfg,
+      pingIntervalMs: 0,
+      inactivityTimeoutMs: 10_000,
+      helloTimeoutMs: 5000,
+      initialBackoffMs: 20,
+      maxBackoffMs: 50,
+      authRetryInitialMs: 15,
+      authRetryMaxMs: 30,
+      tokenRefreshTimeoutMs: 3000,
+      tokenRefreshInitialDelayMs: 15,
+      tokenRefreshMaxDelayMs: 30,
+    });
+
+    try {
+      await waitFor(() => mock.wsClients.size === 1);
+
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "100.1",
+        text: "<@U_CUSTOM_BOT> 調査お願い",
+      });
+
+      await waitFor(() => mock.posted.length === 1);
+      // chat.postMessage の invalid_auth はサーバー未保存なので 1 通だけ正確に届く
+      expect(mock.posted).toEqual([
+        { channel: "C1", thread_ts: "100.1", text: "鍵切替後の調査結果" },
+      ]);
+
+      // Socket 再接続中に appTokenFile も切替直後の一時 invalid_auth に遭うが、落ちずに再接続できる
+      validAppToken = "app-valid-2";
+      const ws = [...mock.wsClients][0]!;
+      setTimeout(() => {
+        writeFileSync(appFile, "app-valid-2\n");
+      }, 40);
+      ws.send(JSON.stringify({ type: "disconnect", reason: "refresh_requested" }));
+
+      await waitFor(
+        () =>
+          mock.apiAuthHeaders.some(
+            (h) => h.method === "apps.connections.open" && h.authorization === "Bearer app-valid-2",
+          ) && mock.wsClients.size === 1,
+      );
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
     }
   });
 });
