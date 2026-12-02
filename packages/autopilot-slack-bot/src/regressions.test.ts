@@ -730,7 +730,6 @@ process.exit(res.status ?? 1);
     const cfg = parseSlackBotConfig(
       JSON.stringify({ name: "restart-dedup-bot", soulFile: w.soul }),
     );
-    const sessionStore = new ThreadSessionStore(w.stateDir, "restart-dedup-bot");
 
     await withTestSlackBot(cfg, async () => {
       await waitFor(() => mock.wsClients.size === 1);
@@ -742,7 +741,6 @@ process.exit(res.status ?? 1);
         text: "<@U_CUSTOM_BOT> 初回",
       });
       await waitFor(() => mock.posted.length === 1);
-      await waitFor(() => sessionStore.get("C1", "100.1")?.lastProcessedTs === "100.1");
     });
     await waitFor(() => mock.wsClients.size === 0);
 

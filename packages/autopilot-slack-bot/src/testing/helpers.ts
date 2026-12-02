@@ -307,6 +307,8 @@ export async function withTestSlackBot(
 
   let fnErr: unknown;
   let hasFnErr = false;
+  let cleanupErr: unknown;
+  let hasCleanupErr = false;
   try {
     await fn(botPromise);
   } catch (e) {
@@ -315,13 +317,20 @@ export async function withTestSlackBot(
   } finally {
     try {
       opts.beforeStop?.();
+    } catch (e) {
+      cleanupErr = e;
+      hasCleanupErr = true;
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       const code = await botPromise;
-      if (!hasFnErr && opts.expectedExitCode !== null) {
+      if (!hasFnErr && !hasCleanupErr && opts.expectedExitCode !== null) {
         expect(code).toBe(opts.expectedExitCode ?? 0);
       }
     }
   }
+  if (hasFnErr && hasCleanupErr) {
+    throw new AggregateError([fnErr, cleanupErr], "テスト本体と後処理の両方で失敗した");
+  }
   if (hasFnErr) throw fnErr;
+  if (hasCleanupErr) throw cleanupErr;
 }
