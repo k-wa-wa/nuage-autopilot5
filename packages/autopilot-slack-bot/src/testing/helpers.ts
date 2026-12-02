@@ -1,7 +1,10 @@
+import { expect } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
+import type { SlackBotConfig } from "../config.ts";
+import { type RunSlackBotOptions, runSlackBot } from "../runner.ts";
 
 export interface RecordedCall {
   agent: string;
@@ -279,4 +282,55 @@ export async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<vo
     await Bun.sleep(15);
   }
   throw new Error("waitFor timeout");
+}
+
+export async function withTestSlackBot(
+  config: SlackBotConfig,
+  fn: (botPromise: Promise<number>) => Promise<void>,
+  opts: {
+    overrides?: Partial<Omit<RunSlackBotOptions, "config">>;
+    expectedExitCode?: number | null;
+    beforeStop?: () => void;
+  } = {},
+): Promise<void> {
+  const botPromise = runSlackBot({
+    config,
+    pingIntervalMs: 0,
+    inactivityTimeoutMs: 10_000,
+    helloTimeoutMs: 5000,
+    initialBackoffMs: 20,
+    maxBackoffMs: 50,
+    authRetryInitialMs: 10,
+    authRetryMaxMs: 20,
+    ...opts.overrides,
+  });
+
+  let fnErr: unknown;
+  let hasFnErr = false;
+  let cleanupErr: unknown;
+  let hasCleanupErr = false;
+  try {
+    await fn(botPromise);
+  } catch (e) {
+    fnErr = e;
+    hasFnErr = true;
+  } finally {
+    try {
+      opts.beforeStop?.();
+    } catch (e) {
+      cleanupErr = e;
+      hasCleanupErr = true;
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      const code = await botPromise;
+      if (!hasFnErr && !hasCleanupErr && opts.expectedExitCode !== null) {
+        expect(code).toBe(opts.expectedExitCode ?? 0);
+      }
+    }
+  }
+  if (hasFnErr && hasCleanupErr) {
+    throw new AggregateError([fnErr, cleanupErr], "テスト本体と後処理の両方で失敗した");
+  }
+  if (hasFnErr) throw fnErr;
+  if (hasCleanupErr) throw cleanupErr;
 }
