@@ -2,13 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseSlackBotConfig } from "./config.ts";
-import { runSlackBot } from "./runner.ts";
 import {
   cleanupWorlds,
   createMockSlackServer,
   setupWorld,
   type WorldCleanup,
   waitFor,
+  withTestSlackBot,
 } from "./testing/helpers.ts";
 
 const MAIN = join(import.meta.dir, "main.ts");
@@ -118,144 +118,135 @@ describe("autopilot-slack-bot E2E", () => {
       }),
     );
 
-    const botPromise = runSlackBot({
-      config: cfg,
-      pingIntervalMs: 0,
-      inactivityTimeoutMs: 10_000,
-      helloTimeoutMs: 5000,
-      initialBackoffMs: 20,
-      maxBackoffMs: 50,
-      authRetryInitialMs: 10,
-      authRetryMaxMs: 20,
-    });
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
 
-    await waitFor(() => mock.wsClients.size === 1);
+      mock.emitEvent({
+        type: "message",
+        channel: "C_OPS",
+        user: "U_DYN_BOT",
+        ts: "99.1",
+        text: "self",
+      });
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C_OPS",
+        user: "U_OTHER_BOT",
+        bot_id: "B_OTHER",
+        ts: "99.2",
+        text: "<@U_DYN_BOT> loop",
+      });
 
-    mock.emitEvent({
-      type: "message",
-      channel: "C_OPS",
-      user: "U_DYN_BOT",
-      ts: "99.1",
-      text: "self",
-    });
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C_OPS",
-      user: "U_OTHER_BOT",
-      bot_id: "B_OTHER",
-      ts: "99.2",
-      text: "<@U_DYN_BOT> loop",
-    });
-
-    const turn1Event = {
-      channel: "C_OPS",
-      user: "U_ALICE",
-      ts: "100.2",
-      thread_ts: "100.1",
-      text: "<@U_DYN_BOT> 原因を調べて",
-    };
-    mock.emitEvent({ ...turn1Event, type: "message" });
-    mock.emitEvent({ ...turn1Event, type: "app_mention" });
-
-    await waitFor(() => mock.posted.length === 1);
-    expect(mock.posted[0]).toEqual({
-      channel: "C_OPS",
-      thread_ts: "100.1",
-      text: "一次調査完了",
-    });
-    expect(mock.repliesCalls).toEqual([{ channel: "C_OPS", ts: "100.1" }]);
-
-    // 参加済みスレッド内であっても、メンション無しの人間どうしの投稿や別 bot 宛て投稿は無視する
-    threadMessages.push(
-      {
-        ts: "100.25",
+      const turn1Event = {
+        channel: "C_OPS",
         user: "U_ALICE",
+        ts: "100.2",
+        thread_ts: "100.1",
+        text: "<@U_DYN_BOT> 原因を調べて",
+      };
+      mock.emitEvent({ ...turn1Event, type: "message" });
+      mock.emitEvent({ ...turn1Event, type: "app_mention" });
+
+      await waitFor(() => mock.posted.length === 1);
+      expect(mock.posted[0]).toEqual({
+        channel: "C_OPS",
+        thread_ts: "100.1",
+        text: "一次調査完了",
+      });
+      expect(mock.repliesCalls).toEqual([{ channel: "C_OPS", ts: "100.1" }]);
+
+      // 参加済みスレッド内であっても、メンション無しの人間どうしの投稿や別 bot 宛て投稿は無視する
+      threadMessages.push(
+        {
+          ts: "100.25",
+          user: "U_ALICE",
+          thread_ts: "100.1",
+          text: "関連 PR も後で見ようね（間の補足メモ）",
+        },
+        {
+          ts: "100.26",
+          user: "U_ALICE",
+          thread_ts: "100.1",
+          text: "<@U_ECHO_BOT> ping",
+        },
+        {
+          ts: "100.27",
+          bot_id: "B_AM",
+          username: "alertmanager",
+          thread_ts: "100.1",
+          text: "[resolved] HighErrorRate",
+        },
+      );
+      mock.emitEvent({
+        type: "message",
+        channel: "C_OPS",
+        user: "U_ALICE",
+        ts: "100.25",
         thread_ts: "100.1",
         text: "関連 PR も後で見ようね（間の補足メモ）",
-      },
-      {
-        ts: "100.26",
+      });
+      mock.emitEvent({
+        type: "message",
+        channel: "C_OPS",
         user: "U_ALICE",
+        ts: "100.26",
         thread_ts: "100.1",
         text: "<@U_ECHO_BOT> ping",
-      },
-      {
-        ts: "100.27",
-        bot_id: "B_AM",
-        username: "alertmanager",
+      });
+      await Bun.sleep(60);
+      expect(mock.posted).toHaveLength(1);
+      expect(w.readCalls()).toHaveLength(1);
+
+      // 同じスレッドで @bot メンションされたときだけ resume で会話を継続し、間の投稿も届く
+      threadMessages.push({
+        ts: "100.3",
+        user: "U_ALICE",
         thread_ts: "100.1",
-        text: "[resolved] HighErrorRate",
-      },
-    );
-    mock.emitEvent({
-      type: "message",
-      channel: "C_OPS",
-      user: "U_ALICE",
-      ts: "100.25",
-      thread_ts: "100.1",
-      text: "関連 PR も後で見ようね（間の補足メモ）",
+        text: "<@U_DYN_BOT> 関連 PR も見て",
+      });
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C_OPS",
+        user: "U_ALICE",
+        ts: "100.3",
+        thread_ts: "100.1",
+        text: "<@U_DYN_BOT> 関連 PR も見て",
+      });
+
+      await waitFor(() => mock.posted.length === 2);
+      expect(mock.posted[1]!.text).toBe("追加確認完了");
+
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C_OPS",
+        user: "U_ALICE",
+        ts: "100.4",
+        thread_ts: "100.1",
+        text: "<@U_DYN_BOT> 最後に要約して",
+      });
+
+      await waitFor(() => mock.posted.length === 3);
+      expect(mock.posted[2]!.text).toBe("新規セッションで引き継ぎ完了");
+      expect(mock.repliesCalls).toHaveLength(4);
+
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+
+      const calls = w.readCalls();
+      expect(calls).toHaveLength(4);
+      expect(calls[0]!.envOrca).toEqual([]);
+      expect(calls[0]!.envSlackTokens).toEqual([]);
+      expect(calls[0]!.prompt).toContain("[firing] HighErrorRate");
+      expect(calls[1]!.args).toContain("--conversation");
+      expect(calls[1]!.args).toContain("agy-conv-1");
+      expect(calls[1]!.prompt).toContain("間の補足メモ");
+      expect(calls[1]!.prompt).toContain("[resolved] HighErrorRate");
+      expect(calls[1]!.prompt).not.toContain("[100.1]");
+      expect(calls[2]!.args).toContain("--conversation");
+      expect(calls[2]!.args).toContain("agy-conv-1");
+      expect(calls[3]!.args).not.toContain("--conversation");
+      expect(calls[3]!.prompt).toContain("[firing] HighErrorRate");
     });
-    mock.emitEvent({
-      type: "message",
-      channel: "C_OPS",
-      user: "U_ALICE",
-      ts: "100.26",
-      thread_ts: "100.1",
-      text: "<@U_ECHO_BOT> ping",
-    });
-    await Bun.sleep(60);
-    expect(mock.posted).toHaveLength(1);
-    expect(w.readCalls()).toHaveLength(1);
-
-    // 同じスレッドで @bot メンションされたときだけ resume で会話を継続し、間の投稿も届く
-    threadMessages.push({
-      ts: "100.3",
-      user: "U_ALICE",
-      thread_ts: "100.1",
-      text: "<@U_DYN_BOT> 関連 PR も見て",
-    });
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C_OPS",
-      user: "U_ALICE",
-      ts: "100.3",
-      thread_ts: "100.1",
-      text: "<@U_DYN_BOT> 関連 PR も見て",
-    });
-
-    await waitFor(() => mock.posted.length === 2);
-    expect(mock.posted[1]!.text).toBe("追加確認完了");
-
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C_OPS",
-      user: "U_ALICE",
-      ts: "100.4",
-      thread_ts: "100.1",
-      text: "<@U_DYN_BOT> 最後に要約して",
-    });
-
-    await waitFor(() => mock.posted.length === 3);
-    expect(mock.posted[2]!.text).toBe("新規セッションで引き継ぎ完了");
-    expect(mock.repliesCalls).toHaveLength(4);
-
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await botPromise).toBe(0);
-
-    const calls = w.readCalls();
-    expect(calls).toHaveLength(4);
-    expect(calls[0]!.envOrca).toEqual([]);
-    expect(calls[0]!.envSlackTokens).toEqual([]);
-    expect(calls[0]!.prompt).toContain("[firing] HighErrorRate");
-    expect(calls[1]!.args).toContain("--conversation");
-    expect(calls[1]!.args).toContain("agy-conv-1");
-    expect(calls[1]!.prompt).toContain("間の補足メモ");
-    expect(calls[1]!.prompt).toContain("[resolved] HighErrorRate");
-    expect(calls[1]!.prompt).not.toContain("[100.1]");
-    expect(calls[2]!.args).toContain("--conversation");
-    expect(calls[2]!.args).toContain("agy-conv-1");
-    expect(calls[3]!.args).not.toContain("--conversation");
-    expect(calls[3]!.prompt).toContain("[firing] HighErrorRate");
   });
 
   test("unavailable 時は次候補へフォールバックし、作業ディレクトリ変更後なら切り替えずスレッドへエラー通知する", async () => {
@@ -281,53 +272,44 @@ describe("autopilot-slack-bot E2E", () => {
       JSON.stringify({ name: "fallback-bot", soulFile: w.soul, workdir }),
     );
 
-    const botPromise = runSlackBot({
-      config: cfg,
-      pingIntervalMs: 0,
-      inactivityTimeoutMs: 10_000,
-      helloTimeoutMs: 5000,
-      initialBackoffMs: 20,
-      maxBackoffMs: 50,
-      authRetryInitialMs: 10,
-      authRetryMaxMs: 20,
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "200.1",
+        text: "<@U_CUSTOM_BOT> check",
+      });
+
+      await waitFor(() => mock.posted.length === 1);
+      expect(mock.posted[0]!.text).toBe("claude が調査完了");
+
+      w.setScript({
+        "3": {
+          code: 1,
+          stderr: "You've hit your session limit",
+          writeWorkdirFile: join(workdir, "touched.txt"),
+        },
+        "4": { code: 0, stdout: "should not run" },
+      });
+
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "300.1",
+        text: "<@U_CUSTOM_BOT> check2",
+      });
+
+      await waitFor(() => mock.posted.length === 2);
+      expect(mock.posted[1]!.text).toContain("[エラー]");
+      expect(mock.posted[1]!.text).toContain("切り替えない");
+
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+      expect(w.readCalls().map((c) => c.agent)).toEqual(["agy", "claude", "agy"]);
     });
-
-    await waitFor(() => mock.wsClients.size === 1);
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "200.1",
-      text: "<@U_CUSTOM_BOT> check",
-    });
-
-    await waitFor(() => mock.posted.length === 1);
-    expect(mock.posted[0]!.text).toBe("claude が調査完了");
-
-    w.setScript({
-      "3": {
-        code: 1,
-        stderr: "You've hit your session limit",
-        writeWorkdirFile: join(workdir, "touched.txt"),
-      },
-      "4": { code: 0, stdout: "should not run" },
-    });
-
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "300.1",
-      text: "<@U_CUSTOM_BOT> check2",
-    });
-
-    await waitFor(() => mock.posted.length === 2);
-    expect(mock.posted[1]!.text).toContain("[エラー]");
-    expect(mock.posted[1]!.text).toContain("切り替えない");
-
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await botPromise).toBe(0);
-    expect(w.readCalls().map((c) => c.agent)).toEqual(["agy", "claude", "agy"]);
   });
 
   test("resume が作業ディレクトリ変更後や通常エラーで失敗したら新規セッションへ切り替えずエラー通知する", async () => {
@@ -353,68 +335,59 @@ describe("autopilot-slack-bot E2E", () => {
     const cfg = parseSlackBotConfig(
       JSON.stringify({ name: "resume-guard-bot", soulFile: w.soul, workdir }),
     );
-    const botPromise = runSlackBot({
-      config: cfg,
-      pingIntervalMs: 0,
-      inactivityTimeoutMs: 10_000,
-      helloTimeoutMs: 5000,
-      initialBackoffMs: 20,
-      maxBackoffMs: 50,
-      authRetryInitialMs: 10,
-      authRetryMaxMs: 20,
-    });
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "100.1",
+        text: "<@U_CUSTOM_BOT> start",
+      });
+      await waitFor(() => mock.posted.length === 1);
 
-    await waitFor(() => mock.wsClients.size === 1);
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "100.1",
-      text: "<@U_CUSTOM_BOT> start",
-    });
-    await waitFor(() => mock.posted.length === 1);
+      // 1. resume が作業ディレクトリを変更した後に unavailable で失敗 -> 切り替えない
+      w.setScript({
+        "2": {
+          code: 1,
+          stderr: "conversation not found",
+          writeWorkdirFile: join(workdir, "partial.txt"),
+        },
+        "3": { code: 0, stdout: "should not run" },
+      });
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "100.2",
+        thread_ts: "100.1",
+        text: "<@U_CUSTOM_BOT> follow up 1",
+      });
+      await waitFor(() => mock.posted.length === 2);
+      expect(mock.posted[1]!.text).toContain("[エラー]");
+      expect(mock.posted[1]!.text).toContain("切り替えない");
 
-    // 1. resume が作業ディレクトリを変更した後に unavailable で失敗 -> 切り替えない
-    w.setScript({
-      "2": {
-        code: 1,
-        stderr: "conversation not found",
-        writeWorkdirFile: join(workdir, "partial.txt"),
-      },
-      "3": { code: 0, stdout: "should not run" },
-    });
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "100.2",
-      thread_ts: "100.1",
-      text: "<@U_CUSTOM_BOT> follow up 1",
-    });
-    await waitFor(() => mock.posted.length === 2);
-    expect(mock.posted[1]!.text).toContain("[エラー]");
-    expect(mock.posted[1]!.text).toContain("切り替えない");
+      // 2. resume が通常の error (exit 1) で失敗 -> unavailable ではないため切り替えない
+      w.setScript({
+        "3": { code: 1, stderr: "unexpected crash" },
+        "4": { code: 0, stdout: "should not run" },
+      });
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "100.3",
+        thread_ts: "100.1",
+        text: "<@U_CUSTOM_BOT> follow up 2",
+      });
+      await waitFor(() => mock.posted.length === 3);
+      expect(mock.posted[2]!.text).toContain("[エラー]");
+      expect(mock.posted[2]!.text).toContain("切り替えない");
 
-    // 2. resume が通常の error (exit 1) で失敗 -> unavailable ではないため切り替えない
-    w.setScript({
-      "3": { code: 1, stderr: "unexpected crash" },
-      "4": { code: 0, stdout: "should not run" },
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+      expect(w.readCalls()).toHaveLength(3);
     });
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "100.3",
-      thread_ts: "100.1",
-      text: "<@U_CUSTOM_BOT> follow up 2",
-    });
-    await waitFor(() => mock.posted.length === 3);
-    expect(mock.posted[2]!.text).toContain("[エラー]");
-    expect(mock.posted[2]!.text).toContain("切り替えない");
-
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await botPromise).toBe(0);
-    expect(w.readCalls()).toHaveLength(3);
   });
 
   test("timeoutSec を超えたらエージェントを停止してスレッドへタイムアウト通知を投稿する", async () => {
@@ -434,33 +407,21 @@ describe("autopilot-slack-bot E2E", () => {
     const cfg = parseSlackBotConfig(
       JSON.stringify({ name: "timeout-bot", soulFile: w.soul, timeoutSec: 0.2 }),
     );
-    const botPromise = runSlackBot({
-      config: cfg,
-      pingIntervalMs: 0,
-      inactivityTimeoutMs: 10_000,
-      helloTimeoutMs: 5000,
-      initialBackoffMs: 20,
-      maxBackoffMs: 50,
-      authRetryInitialMs: 10,
-      authRetryMaxMs: 20,
+    await withTestSlackBot(cfg, async () => {
+      await waitFor(() => mock.wsClients.size === 1);
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "500.1",
+        text: "<@U_CUSTOM_BOT> slow",
+      });
+
+      await waitFor(() => mock.posted.length === 1);
+      expect(mock.posted[0]!.thread_ts).toBe("500.1");
+      expect(mock.posted[0]!.text).toContain("[エラー]");
+      expect(mock.posted[0]!.text).toContain("タイムアウト");
     });
-
-    await waitFor(() => mock.wsClients.size === 1);
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "500.1",
-      text: "<@U_CUSTOM_BOT> slow",
-    });
-
-    await waitFor(() => mock.posted.length === 1);
-    expect(mock.posted[0]!.thread_ts).toBe("500.1");
-    expect(mock.posted[0]!.text).toContain("[エラー]");
-    expect(mock.posted[0]!.text).toContain("タイムアウト");
-
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await botPromise).toBe(0);
   });
 
   test("エージェント実行中に SIGTERM を受けたら子プロセスを停止して exit 0 で終わる", async () => {
@@ -480,52 +441,43 @@ describe("autopilot-slack-bot E2E", () => {
     process.env.SLACK_APP_TOKEN = "xapp-spiffe";
 
     const cfg = parseSlackBotConfig(JSON.stringify({ name: "sigterm-bot", soulFile: w.soul }));
-    const botPromise = runSlackBot({
-      config: cfg,
-      pingIntervalMs: 0,
-      inactivityTimeoutMs: 10_000,
-      helloTimeoutMs: 5000,
-      initialBackoffMs: 20,
-      maxBackoffMs: 50,
-      authRetryInitialMs: 10,
-      authRetryMaxMs: 20,
-    });
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "600.1",
+        text: "<@U_CUSTOM_BOT> run",
+      });
 
-    await waitFor(() => mock.wsClients.size === 1);
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "600.1",
-      text: "<@U_CUSTOM_BOT> run",
-    });
+      let agentPid = 0;
+      await waitFor(() => {
+        try {
+          agentPid = Number(readFileSync(pidFile, "utf8"));
+          return agentPid > 0;
+        } catch {
+          return false;
+        }
+      });
 
-    let agentPid = 0;
-    await waitFor(() => {
-      try {
-        agentPid = Number(readFileSync(pidFile, "utf8"));
-        return agentPid > 0;
-      } catch {
-        return false;
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+      // SIGTERM での中断時はスレッドへ不要なエラー返信を出さない
+      expect(mock.posted).toHaveLength(0);
+
+      let alive = true;
+      for (let i = 0; i < 40; i++) {
+        try {
+          process.kill(agentPid, 0);
+          await Bun.sleep(25);
+        } catch {
+          alive = false;
+          break;
+        }
       }
+      expect(alive).toBe(false);
     });
-
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await botPromise).toBe(0);
-    // SIGTERM での中断時はスレッドへ不要なエラー返信を出さない
-    expect(mock.posted).toHaveLength(0);
-
-    let alive = true;
-    for (let i = 0; i < 40; i++) {
-      try {
-        process.kill(agentPid, 0);
-        await Bun.sleep(25);
-      } catch {
-        alive = false;
-        break;
-      }
-    }
-    expect(alive).toBe(false);
   });
 
   test("同一スレッドの連続投稿は直列実行し、異なるスレッドは並列実行する", async () => {
@@ -551,39 +503,27 @@ describe("autopilot-slack-bot E2E", () => {
       JSON.stringify({ name: "concurrency-bot", soulFile: w.soul, concurrency: 2 }),
     );
 
-    const botPromise = runSlackBot({
-      config: cfg,
-      pingIntervalMs: 0,
-      inactivityTimeoutMs: 10_000,
-      helloTimeoutMs: 5000,
-      initialBackoffMs: 20,
-      maxBackoffMs: 50,
-      authRetryInitialMs: 10,
-      authRetryMaxMs: 20,
+    await withTestSlackBot(cfg, async () => {
+      await waitFor(() => mock.wsClients.size === 1);
+
+      mock.emitEvent({ type: "app_mention", channel: "C1", user: "U1", ts: "10.1", text: "A1" });
+      mock.emitEvent({
+        type: "app_mention",
+        channel: "C1",
+        user: "U1",
+        ts: "10.2",
+        thread_ts: "10.1",
+        text: "A2",
+      });
+      mock.emitEvent({ type: "app_mention", channel: "C1", user: "U1", ts: "20.1", text: "B1" });
+
+      await waitFor(() => mock.posted.length === 3);
+
+      expect(mock.posted.map((m) => `${m.thread_ts}:${m.text}`)).toEqual([
+        "20.1:reply-B1",
+        "10.1:reply-A1",
+        "10.1:reply-A2",
+      ]);
     });
-
-    await waitFor(() => mock.wsClients.size === 1);
-
-    mock.emitEvent({ type: "app_mention", channel: "C1", user: "U1", ts: "10.1", text: "A1" });
-    mock.emitEvent({
-      type: "app_mention",
-      channel: "C1",
-      user: "U1",
-      ts: "10.2",
-      thread_ts: "10.1",
-      text: "A2",
-    });
-    mock.emitEvent({ type: "app_mention", channel: "C1", user: "U1", ts: "20.1", text: "B1" });
-
-    await waitFor(() => mock.posted.length === 3);
-
-    expect(mock.posted.map((m) => `${m.thread_ts}:${m.text}`)).toEqual([
-      "20.1:reply-B1",
-      "10.1:reply-A1",
-      "10.1:reply-A2",
-    ]);
-
-    process.emit("SIGTERM", "SIGTERM");
-    expect(await botPromise).toBe(0);
   });
 });
