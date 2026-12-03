@@ -32,7 +32,7 @@ description: 人間と合意した仕事を、裏で最後まで自走させる�
 
 `.autopilot/status` と `.autopilot/result.md` を読み、人間に返す。
 
-- 結果（done / needs-human / failed）と PR の URL
+- 結果（done / needs-human / failed）と PR（owner/repo#番号 形式）
 - 主な判断と、見送ったレビュー指摘
 - 人間の判断が必要なこと（あれば選択肢と推奨を添える）
 
