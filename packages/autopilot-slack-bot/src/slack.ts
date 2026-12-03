@@ -15,6 +15,12 @@ const FATAL_SLACK_ERRORS = new Set([
   "missing_scope",
   "channel_not_found",
   "thread_not_found",
+  "message_not_found",
+  "already_reacted",
+  "no_reaction",
+  "invalid_name",
+  "no_item_specified",
+  "too_many_reactions",
   "unknown_method",
 ]);
 
@@ -497,6 +503,37 @@ export class SlackWebClient {
       channel: typeof data.channel === "string" ? data.channel : params.channel,
       ts: typeof data.ts === "string" ? data.ts : "",
     };
+  }
+
+  private async updateReaction(
+    method: "reactions.add" | "reactions.remove",
+    params: { channel: string; timestamp: string; name: string },
+    opts: { signal?: AbortSignal; allowFirstAttemptWhenAborted?: boolean } = {},
+  ): Promise<void> {
+    await this.callApi(
+      method,
+      this.botTokenChannel,
+      { channel: params.channel, timestamp: params.timestamp, name: params.name },
+      opts,
+    );
+  }
+
+  async addReaction(
+    params: { channel: string; timestamp: string; name: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.updateReaction("reactions.add", params, { signal });
+  }
+
+  async removeReaction(
+    params: { channel: string; timestamp: string; name: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    // 停止要求後も受付時に付けたリアクションの初回解除送信は試みる。
+    await this.updateReaction("reactions.remove", params, {
+      signal,
+      allowFirstAttemptWhenAborted: true,
+    });
   }
 }
 

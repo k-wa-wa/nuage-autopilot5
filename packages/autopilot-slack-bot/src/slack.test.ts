@@ -604,6 +604,132 @@ describe("SlackWebClient", () => {
     const replies = await client.getThreadReplies("C1", "100.1");
     expect(replies[0]?.reply_count).toBe(250);
   });
+
+  test("addReaction / removeReaction はファイルトークン更新に対応し、確定エラーは非リトライ失敗する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-slack-react-"));
+    tempDirs.push(dir);
+    const botFile = join(dir, "bot.jwt");
+    writeFileSync(botFile, "bot-stale\n");
+
+    const calls: Array<{ method: string; auth: string | null; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const method = new URL(req.url).pathname.slice("/slack/api/".length);
+        const auth = req.headers.get("authorization");
+        const body = (await req.json()) as Record<string, unknown>;
+        calls.push({ method, auth, body });
+
+        if (method === "reactions.add") {
+          if (auth === "Bearer bot-stale") {
+            writeFileSync(botFile, "bot-fresh\n");
+            return Response.json({ ok: false, error: "invalid_auth" }, { status: 401 });
+          }
+          if (body.timestamp === "dup.1") {
+            return Response.json({ ok: false, error: "already_reacted" });
+          }
+          return Response.json({ ok: true });
+        }
+        if (method === "reactions.remove") {
+          if (body.timestamp === "missing.1") {
+            return Response.json({ ok: false, error: "no_reaction" });
+          }
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    servers.push(srv);
+
+    const client = new SlackWebClient({
+      apiBaseUrl: `http://127.0.0.1:${srv.port}/slack/api`,
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: "app",
+      tokenRefreshTimeoutMs: 1000,
+      tokenRefreshInitialDelayMs: 10,
+      tokenRefreshMaxDelayMs: 20,
+    });
+
+    await client.addReaction({ channel: "D01", timestamp: "10.1", name: "eyes" });
+    await client.removeReaction({ channel: "D01", timestamp: "10.1", name: "eyes" });
+
+    expect(calls).toEqual([
+      {
+        method: "reactions.add",
+        auth: "Bearer bot-stale",
+        body: { channel: "D01", timestamp: "10.1", name: "eyes" },
+      },
+      {
+        method: "reactions.add",
+        auth: "Bearer bot-fresh",
+        body: { channel: "D01", timestamp: "10.1", name: "eyes" },
+      },
+      {
+        method: "reactions.remove",
+        auth: "Bearer bot-fresh",
+        body: { channel: "D01", timestamp: "10.1", name: "eyes" },
+      },
+    ]);
+
+    await expect(
+      client.addReaction({ channel: "D01", timestamp: "dup.1", name: "eyes" }),
+    ).rejects.toMatchObject({
+      code: "already_reacted",
+      retryable: false,
+    });
+    await expect(
+      client.removeReaction({ channel: "D01", timestamp: "missing.1", name: "eyes" }),
+    ).rejects.toMatchObject({
+      code: "no_reaction",
+      retryable: false,
+    });
+  });
+
+  test("removeReaction は停止要求後でも初回解除送信を試み、リトライ待ちのみ中断する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-slack-react-abort-"));
+    tempDirs.push(dir);
+    const botFile = join(dir, "bot.jwt");
+    writeFileSync(botFile, "bot-jwt\n");
+
+    const ac = new AbortController();
+    ac.abort();
+    let seen = 0;
+
+    const client = new SlackWebClient({
+      apiBaseUrl: "https://monitoring.wpcapp.net/slack/api",
+      botToken: createFileTokenProvider({
+        label: "SLACK_BOT_TOKEN_FILE",
+        filePath: botFile,
+        maxRetries: 0,
+        retryDelayMs: 0,
+      }),
+      appToken: "app",
+      tokenRefreshTimeoutMs: 60_000,
+      tokenRefreshInitialDelayMs: 10_000,
+      signal: ac.signal,
+      fetchFn: (async (_input: string | URL | Request) => {
+        seen++;
+        if (seen === 1) {
+          return Response.json({ ok: true });
+        }
+        return Response.json({ ok: false, error: "invalid_auth" });
+      }) as typeof fetch,
+    });
+
+    await client.removeReaction({ channel: "D01", timestamp: "10.1", name: "eyes" });
+    expect(seen).toBe(1);
+
+    const t0 = Date.now();
+    await expect(
+      client.removeReaction({ channel: "D01", timestamp: "10.2", name: "eyes" }),
+    ).rejects.toMatchObject({ code: "aborted" });
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
 });
 
 describe("SocketModeClient", () => {

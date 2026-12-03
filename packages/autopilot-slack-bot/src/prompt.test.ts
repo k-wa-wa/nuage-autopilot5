@@ -363,6 +363,35 @@ describe("buildSlackPrompt", () => {
     expect(resumeWithoutDelta).not.toContain("## スレッド文脈（履歴）");
     expect(resumeWithoutDelta).not.toContain("(スレッド履歴なし)");
   });
+
+  test("DM メッセージイベントではトリガー種別 dm_message と channel_type をプロンプトに含める", () => {
+    const prompt = buildSlackPrompt({
+      config: baseConfig,
+      botDisplayName: "autopilot-bot",
+      soulText: "# SOUL",
+      nowIso: "2026-12-03T00:00:00.000Z",
+      workdir: "/tmp/work",
+      decision: {
+        kind: "dm_message",
+        channel: "D01",
+        threadTs: "100.1",
+        messageTs: "100.1",
+        event: {
+          type: "message",
+          channel: "D01",
+          channel_type: "im",
+          ts: "100.1",
+          user: "U1",
+          text: "DM で確認お願い",
+        },
+      },
+      sessionMode: "start",
+      threadMessages: [],
+    });
+    expect(prompt).toContain("- トリガー種別: dm_message");
+    expect(prompt).toContain('"channel_type": "im"');
+    expect(prompt).toContain("DM で確認お願い");
+  });
 });
 
 describe("splitSlackMessage", () => {

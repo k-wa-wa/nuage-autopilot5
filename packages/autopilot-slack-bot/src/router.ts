@@ -18,7 +18,7 @@ export interface BotIdentity {
   userName: string | null;
 }
 
-export type TriggerKind = "app_mention";
+export type TriggerKind = "app_mention" | "dm_message";
 
 export interface RouteDecision {
   kind: TriggerKind;
@@ -55,7 +55,19 @@ export const appMentionRule: RouteRule = (event) => {
   };
 };
 
-export const DEFAULT_ROUTE_RULES: readonly RouteRule[] = [appMentionRule];
+export const dmMessageRule: RouteRule = (event) => {
+  if (event.type !== "message" || event.channel_type !== "im") return null;
+  if (!event.channel || !event.ts) return null;
+  return {
+    kind: "dm_message",
+    channel: event.channel,
+    threadTs: resolveThreadTs(event),
+    messageTs: event.ts,
+    event,
+  };
+};
+
+export const DEFAULT_ROUTE_RULES: readonly RouteRule[] = [appMentionRule, dmMessageRule];
 
 export interface EventRouterOptions {
   rules?: readonly RouteRule[];
