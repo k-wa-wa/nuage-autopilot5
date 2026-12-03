@@ -21,6 +21,13 @@ export interface PostedMessage {
   text: string;
 }
 
+export interface ReactionCall {
+  method: "reactions.add" | "reactions.remove";
+  channel: string;
+  timestamp: string;
+  name: string;
+}
+
 export interface WorldCleanup {
   dir: string;
   servers: Array<{ stop: (closeActive?: boolean) => void }>;
@@ -139,8 +146,12 @@ export function createMockSlackServer(opts: {
   repliesDelayMs?: number;
   failPostOnCall?: number;
   postDelayMs?: number;
+  failReactionsAddError?: string | ((callCount: number) => string | undefined);
+  failReactionsRemoveError?: string | ((callCount: number) => string | undefined);
+  reactionsDelayMs?: number;
   onRepliesCalled?: () => void;
   onPostCalled?: (callCount: number) => void;
+  onReactionCalled?: (call: ReactionCall) => void;
   authorizeRequest?: (method: string, authorization: string | null) => boolean;
   threads?: Record<string, Array<Record<string, unknown>>>;
 }) {
@@ -151,10 +162,14 @@ export function createMockSlackServer(opts: {
 
   const posted: PostedMessage[] = [];
   const repliesCalls: Array<{ channel: string; ts: string }> = [];
+  const reactionCalls: ReactionCall[] = [];
+  const activeReactions = new Map<string, Set<string>>();
   const apiAuthHeaders: Array<{ method: string; authorization: string | null }> = [];
   const acked: string[] = [];
   const wsClients = new Set<ServerWebSocket<unknown>>();
   let postCounter = 0;
+  let reactionsAddCounter = 0;
+  let reactionsRemoveCounter = 0;
 
   let port = 0;
   const srv = Bun.serve({
@@ -228,6 +243,55 @@ export function createMockSlackServer(opts: {
         posted.push(msg);
         return Response.json({ ok: true, channel: msg.channel, ts: `bot.${postCounter}` });
       }
+      if (method === "reactions.add" || method === "reactions.remove") {
+        const call: ReactionCall = {
+          method,
+          channel: String(body.channel ?? ""),
+          timestamp: String(body.timestamp ?? ""),
+          name: String(body.name ?? ""),
+        };
+        reactionCalls.push(call);
+        opts.onReactionCalled?.(call);
+        if (opts.reactionsDelayMs) {
+          await Bun.sleep(opts.reactionsDelayMs);
+        }
+        const key = `${call.channel}:${call.timestamp}`;
+        if (method === "reactions.add") {
+          reactionsAddCounter++;
+          const injected =
+            typeof opts.failReactionsAddError === "function"
+              ? opts.failReactionsAddError(reactionsAddCounter)
+              : opts.failReactionsAddError;
+          if (injected) {
+            return Response.json({ ok: false, error: injected });
+          }
+          let set = activeReactions.get(key);
+          if (!set) {
+            set = new Set();
+            activeReactions.set(key, set);
+          }
+          if (set.has(call.name)) {
+            return Response.json({ ok: false, error: "already_reacted" });
+          }
+          set.add(call.name);
+          return Response.json({ ok: true });
+        }
+        reactionsRemoveCounter++;
+        const injected =
+          typeof opts.failReactionsRemoveError === "function"
+            ? opts.failReactionsRemoveError(reactionsRemoveCounter)
+            : opts.failReactionsRemoveError;
+        if (injected) {
+          return Response.json({ ok: false, error: injected });
+        }
+        const set = activeReactions.get(key);
+        if (!set?.has(call.name)) {
+          return Response.json({ ok: false, error: "no_reaction" });
+        }
+        set.delete(call.name);
+        if (set.size === 0) activeReactions.delete(key);
+        return Response.json({ ok: true });
+      }
       return Response.json({ ok: false, error: "unknown_method" });
     },
     websocket: {
@@ -268,6 +332,8 @@ export function createMockSlackServer(opts: {
     baseUrl: `http://127.0.0.1:${srv.port}/slack/api/`,
     posted,
     repliesCalls,
+    reactionCalls,
+    activeReactions,
     apiAuthHeaders,
     acked,
     wsClients,

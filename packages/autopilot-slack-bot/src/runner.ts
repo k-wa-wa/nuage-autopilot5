@@ -31,6 +31,25 @@ import { type BotIdentity, EventRouter, type RouteDecision, type SlackEvent } fr
 import { SlackApiError, SlackWebClient, SocketModeClient } from "./slack.ts";
 import { type ThreadSessionState, ThreadSessionStore, threadKey } from "./state.ts";
 
+const PROCESSING_REACTION = "eyes";
+
+const UNATTACHED_REACTION_ERRORS = new Set([
+  "aborted",
+  "token_read_error",
+  "invalid_auth",
+  "not_authed",
+  "account_inactive",
+  "token_revoked",
+  "invalid_arg_name",
+  "missing_scope",
+  "channel_not_found",
+  "message_not_found",
+  "invalid_name",
+  "no_item_specified",
+  "too_many_reactions",
+  "unknown_method",
+]);
+
 function appendLog(logPath: string, prefix: string, msg: string): void {
   const time = new Date().toISOString();
   appendFileSync(logPath, `[${time}] ${prefix}${msg}\n`);
@@ -437,6 +456,43 @@ export async function runSlackBot(opts: RunSlackBotOptions): Promise<number> {
     };
   };
 
+  const addProcessingReaction = async (channel: string, messageTs: string): Promise<boolean> => {
+    try {
+      await slackClient.addReaction({
+        channel,
+        timestamp: messageTs,
+        name: PROCESSING_REACTION,
+      });
+      return true;
+    } catch (e) {
+      if (e instanceof SlackApiError && e.code === "aborted") {
+        return false;
+      }
+      warn(
+        `reactions.add 失敗 (channel=${channel}, ts=${messageTs}, name=${PROCESSING_REACTION}): ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+      return !(e instanceof SlackApiError && UNATTACHED_REACTION_ERRORS.has(e.code));
+    }
+  };
+
+  const removeProcessingReaction = async (channel: string, messageTs: string): Promise<void> => {
+    try {
+      await slackClient.removeReaction({
+        channel,
+        timestamp: messageTs,
+        name: PROCESSING_REACTION,
+      });
+    } catch (e) {
+      warn(
+        `reactions.remove 失敗 (channel=${channel}, ts=${messageTs}, name=${PROCESSING_REACTION}): ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+    }
+  };
+
   const handleDecision = async (decision: RouteDecision, identity: BotIdentity): Promise<void> => {
     if (shutdownController.signal.aborted) return;
     const key = threadKey(decision.channel, decision.threadTs);
@@ -685,10 +741,19 @@ export async function runSlackBot(opts: RunSlackBotOptions): Promise<number> {
       if (!decision) return;
 
       const key = threadKey(decision.channel, decision.threadTs);
+      // 受付時点（キュー待ちを含む）で eyes リアクションを付け、処理完了または中断時に必ず外す。
+      const reactionAddPromise = addProcessingReaction(decision.channel, decision.messageTs);
       void queue
         .enqueue(key, async () => {
-          if (shutdownController.signal.aborted) return;
-          await handleDecision(decision, identity);
+          const shouldRemoveReaction = await reactionAddPromise;
+          try {
+            if (shutdownController.signal.aborted) return;
+            await handleDecision(decision, identity);
+          } finally {
+            if (shouldRemoveReaction) {
+              await removeProcessingReaction(decision.channel, decision.messageTs);
+            }
+          }
         })
         .catch((err) => {
           error(

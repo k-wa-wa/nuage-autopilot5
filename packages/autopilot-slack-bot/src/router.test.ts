@@ -290,4 +290,141 @@ describe("EventRouter", () => {
       )?.messageTs,
     ).toBe("100.3");
   });
+
+  test("DM (channel_type=im) の直下投稿とスレッド内返信を対象にし、公開チャンネルは無視する", () => {
+    const router = new EventRouter();
+    const ctx = makeCtx();
+
+    // DM 直下（thread_ts 無し）-> threadTs = event.ts
+    const dmRoot = router.route(
+      {
+        type: "message",
+        channel: "D01",
+        channel_type: "im",
+        user: "U_HUMAN",
+        ts: "600.1",
+        text: "Pod が落ちているみたい",
+      },
+      ctx,
+    );
+    expect(dmRoot).toMatchObject({
+      kind: "dm_message",
+      channel: "D01",
+      threadTs: "600.1",
+      messageTs: "600.1",
+    });
+
+    // DM スレッド内返信（thread_ts あり）-> threadTs = event.thread_ts
+    const dmReply = router.route(
+      {
+        type: "message",
+        channel: "D01",
+        channel_type: "im",
+        user: "U_HUMAN",
+        ts: "600.2",
+        thread_ts: "600.1",
+        text: "ログも見て",
+      },
+      ctx,
+    );
+    expect(dmReply).toMatchObject({
+      kind: "dm_message",
+      channel: "D01",
+      threadTs: "600.1",
+      messageTs: "600.2",
+    });
+
+    // DM でも自分自身・他 bot・subtype 付きは無視する
+    expect(
+      router.route(
+        {
+          type: "message",
+          channel: "D01",
+          channel_type: "im",
+          user: "U_BOT_DYNAMIC",
+          ts: "600.3",
+          thread_ts: "600.1",
+          text: "self reply",
+        },
+        ctx,
+      ),
+    ).toBeNull();
+    expect(
+      router.route(
+        {
+          type: "message",
+          channel: "D01",
+          channel_type: "im",
+          user: "U_OTHER_BOT",
+          bot_id: "B_OTHER",
+          ts: "600.4",
+          text: "bot message",
+        },
+        ctx,
+      ),
+    ).toBeNull();
+    expect(
+      router.route(
+        {
+          type: "message",
+          channel: "D01",
+          channel_type: "im",
+          user: "U_HUMAN",
+          subtype: "message_changed",
+          ts: "600.5",
+          text: "edited",
+        },
+        ctx,
+      ),
+    ).toBeNull();
+
+    // 公開チャンネル・プライベートチャンネル・グループ DM の通常メッセージは無視する
+    for (const chType of ["channel", "group", "mpim"] as const) {
+      expect(
+        router.route(
+          {
+            type: "message",
+            channel: "C_PUB",
+            channel_type: chType,
+            user: "U_HUMAN",
+            ts: "700.1",
+            text: "通常の会話",
+          },
+          ctx,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  test("DM 内でメンション付き投稿により message と app_mention の両方が届いても 1 回のみ処理する", () => {
+    const router = new EventRouter();
+    const ctx = makeCtx();
+
+    // 1. message (channel_type=im) -> app_mention の順
+    const dmMsg = {
+      type: "message",
+      channel: "D01",
+      channel_type: "im",
+      user: "U_HUMAN",
+      ts: "800.1",
+      text: "<@U_BOT_DYNAMIC> 確認して",
+    };
+    const dmMention = { ...dmMsg, type: "app_mention" };
+    expect(router.route(dmMsg, ctx)?.kind).toBe("dm_message");
+    expect(router.route(dmMention, ctx)).toBeNull();
+
+    // 2. app_mention -> message (channel_type=im) の順
+    const dmMention2 = {
+      type: "app_mention",
+      channel: "D01",
+      channel_type: "im",
+      user: "U_HUMAN",
+      ts: "800.2",
+      thread_ts: "800.1",
+      text: "<@U_BOT_DYNAMIC> 続けて",
+    };
+    const dmMsg2 = { ...dmMention2, type: "message" };
+    expect(router.route(dmMention2, ctx)?.kind).toBe("app_mention");
+    expect(router.route(dmMsg2, ctx)).toBeNull();
+  });
 });

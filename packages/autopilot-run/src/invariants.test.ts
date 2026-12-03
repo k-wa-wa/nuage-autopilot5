@@ -81,14 +81,16 @@ describe("責務が 1 箇所に閉じている", () => {
     expect(pipeline).not.toMatch(/from "node:|from "\.\/exec\.ts"|from "\.\/state\.ts"|Bun\./);
   });
 
-  test("autopilot-slack-bot: すべての Slack API 呼び出しが withFreshToken を通り、既定トリガーは app_mention のみ", () => {
+  test("autopilot-slack-bot: すべての Slack API 呼び出しが withFreshToken を通り、既定トリガーは app_mention と DM message のみ", () => {
     const slack = slackBotSources.find((s) => s.name === "slack.ts")!.text;
     const router = slackBotSources.find((s) => s.name === "router.ts")!.text;
     expect(slack).toContain("export async function withFreshToken");
     expect(slack.match(/this\.fetchFn\(/g)?.length).toBe(1);
     expect(slack.match(/withFreshToken\(/g)?.length).toBe(1);
     expect(router).not.toContain("participatingThreadReplyRule");
-    expect(router).toContain("DEFAULT_ROUTE_RULES: readonly RouteRule[] = [appMentionRule]");
+    expect(router).toContain(
+      "DEFAULT_ROUTE_RULES: readonly RouteRule[] = [appMentionRule, dmMessageRule]",
+    );
   });
 });
 

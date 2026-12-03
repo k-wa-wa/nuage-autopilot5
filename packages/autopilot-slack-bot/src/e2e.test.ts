@@ -526,4 +526,144 @@ describe("autopilot-slack-bot E2E", () => {
       ]);
     });
   });
+
+  test("DM 直下投稿は thread_ts=event.ts で返信し、スレッド返信で resume し、受付〜完了の間 eyes リアクションを付け外しする", async () => {
+    const w = setupWorld(cleanups, {
+      "1": {
+        code: 0,
+        sleepMs: 80,
+        stdout: JSON.stringify({ conversation_id: "agy-dm-1", response: "DM 初回調査完了" }),
+      },
+      "2": {
+        code: 0,
+        stdout: JSON.stringify({ conversation_id: "agy-dm-1", response: "DM 継続確認完了" }),
+      },
+      "3": {
+        code: 1,
+        stderr: "unexpected agent error",
+      },
+    });
+    const modelsFile = join(w.root, "models.yaml");
+    writeFileSync(modelsFile, "roles:\n  impl: [agy]\n");
+    process.env.AUTOPILOT_MODELS = modelsFile;
+
+    const dmThreads: Array<Record<string, unknown>> = [
+      { ts: "100.1", user: "U_ALICE", text: "DM で質問です" },
+    ];
+    const mock = createMockSlackServer({
+      botUserId: "U_DYN_BOT",
+      botId: "B_DYN_BOT",
+      threads: {
+        "D_DM:100.1": dmThreads,
+      },
+    });
+    w.servers.push(mock.srv);
+    process.env.SLACK_API_BASE_URL = mock.baseUrl;
+    process.env.SLACK_BOT_TOKEN = "xoxb-spiffe";
+    process.env.SLACK_APP_TOKEN = "xapp-spiffe";
+
+    const cfg = parseSlackBotConfig(JSON.stringify({ name: "dm-reaction-bot", soulFile: w.soul }));
+
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
+
+      // 公開チャンネルのメンション無し投稿は引き続き無視し、リアクションも付けない
+      mock.emitEvent({
+        type: "message",
+        channel: "C_PUBLIC",
+        channel_type: "channel",
+        user: "U_ALICE",
+        ts: "50.1",
+        text: "雑談",
+      });
+      await Bun.sleep(40);
+      expect(mock.reactionCalls).toHaveLength(0);
+      expect(w.readCalls()).toHaveLength(0);
+
+      // 1. DM 直下投稿（メンション付きで message と app_mention が両方届いても 1 回のみ実行）
+      const dmRootEvent = {
+        channel: "D_DM",
+        channel_type: "im",
+        user: "U_ALICE",
+        ts: "100.1",
+        text: "<@U_DYN_BOT> DM で質問です",
+      };
+      mock.emitEvent({ ...dmRootEvent, type: "message" });
+      mock.emitEvent({ ...dmRootEvent, type: "app_mention" });
+
+      // エージェント実行中は eyes リアクションが付与されている
+      await waitFor(() => w.readCalls().length === 1);
+      expect(mock.activeReactions.get("D_DM:100.1")?.has("eyes")).toBe(true);
+
+      await waitFor(() => mock.posted.length === 1);
+      expect(mock.posted[0]).toEqual({
+        channel: "D_DM",
+        thread_ts: "100.1",
+        text: "DM 初回調査完了",
+      });
+      await waitFor(() => !mock.activeReactions.has("D_DM:100.1"));
+
+      // 2. DM スレッド内返信 -> thread_ts=100.1 で resume される
+      dmThreads.push(
+        { ts: "100.15", bot_id: "B_DYN_BOT", thread_ts: "100.1", text: "DM 初回調査完了" },
+        { ts: "100.2", user: "U_ALICE", thread_ts: "100.1", text: "追加で調べて" },
+      );
+      mock.emitEvent({
+        type: "message",
+        channel: "D_DM",
+        channel_type: "im",
+        user: "U_ALICE",
+        ts: "100.2",
+        thread_ts: "100.1",
+        text: "追加で調べて",
+      });
+
+      await waitFor(() => mock.posted.length === 2);
+      expect(mock.posted[1]).toEqual({
+        channel: "D_DM",
+        thread_ts: "100.1",
+        text: "DM 継続確認完了",
+      });
+      await waitFor(() => !mock.activeReactions.has("D_DM:100.2"));
+
+      // 3. エラー投稿後も eyes リアクションが解除される
+      mock.emitEvent({
+        type: "message",
+        channel: "D_DM",
+        channel_type: "im",
+        user: "U_ALICE",
+        ts: "200.1",
+        text: "失敗する新規相談",
+      });
+
+      await waitFor(() => mock.posted.length === 3);
+      expect(mock.posted[2]!.channel).toBe("D_DM");
+      expect(mock.posted[2]!.thread_ts).toBe("200.1");
+      expect(mock.posted[2]!.text).toContain("[エラー]");
+      await waitFor(() => !mock.activeReactions.has("D_DM:200.1"));
+
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+
+      const calls = w.readCalls();
+      expect(calls).toHaveLength(3);
+      expect(calls[1]!.args).toContain("--conversation");
+      expect(calls[1]!.args).toContain("agy-dm-1");
+      // conversations.history は呼ばず、常に conversations.replies のみ呼ばれる
+      expect(mock.apiAuthHeaders.some((h) => h.method === "conversations.history")).toBe(false);
+      expect(mock.repliesCalls).toEqual([
+        { channel: "D_DM", ts: "100.1" },
+        { channel: "D_DM", ts: "100.1" },
+        { channel: "D_DM", ts: "200.1" },
+      ]);
+      expect(mock.reactionCalls).toEqual([
+        { method: "reactions.add", channel: "D_DM", timestamp: "100.1", name: "eyes" },
+        { method: "reactions.remove", channel: "D_DM", timestamp: "100.1", name: "eyes" },
+        { method: "reactions.add", channel: "D_DM", timestamp: "100.2", name: "eyes" },
+        { method: "reactions.remove", channel: "D_DM", timestamp: "100.2", name: "eyes" },
+        { method: "reactions.add", channel: "D_DM", timestamp: "200.1", name: "eyes" },
+        { method: "reactions.remove", channel: "D_DM", timestamp: "200.1", name: "eyes" },
+      ]);
+    });
+  });
 });

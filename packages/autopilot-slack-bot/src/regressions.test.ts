@@ -936,4 +936,129 @@ process.exit(res.status ?? 1);
       },
     );
   });
+
+  test("reactions.add / reactions.remove が失敗しても警告ログのみで回答投稿と常駐を止めない", async () => {
+    const w = setupWorld(cleanups, {
+      "1": { code: 0, stdout: "add失敗でも完了" },
+      "2": { code: 0, stdout: "remove失敗でも完了" },
+    });
+    const modelsFile = join(w.root, "models.yaml");
+    writeFileSync(modelsFile, "roles:\n  impl: [claude]\n");
+    process.env.AUTOPILOT_MODELS = modelsFile;
+
+    const mock = createMockSlackServer({
+      failReactionsAddError: (n) => (n === 1 ? "already_reacted" : undefined),
+      failReactionsRemoveError: (n) => (n === 1 ? "no_reaction" : "internal_error"),
+    });
+    w.servers.push(mock.srv);
+    process.env.SLACK_API_BASE_URL = mock.baseUrl;
+    process.env.SLACK_BOT_TOKEN = "xoxb-spiffe";
+    process.env.SLACK_APP_TOKEN = "xapp-spiffe";
+
+    const cfg = parseSlackBotConfig(
+      JSON.stringify({ name: "reaction-fail-resilient-bot", soulFile: w.soul }),
+    );
+    const logPath = join(w.stateDir, "logs", "slack-bot-reaction-fail-resilient-bot.log");
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
+
+      mock.emitEvent({
+        type: "message",
+        channel: "D01",
+        channel_type: "im",
+        user: "U1",
+        ts: "100.1",
+        text: "1件目",
+      });
+      await waitFor(() => mock.posted.length === 1);
+      expect(mock.posted[0]).toEqual({
+        channel: "D01",
+        thread_ts: "100.1",
+        text: "add失敗でも完了",
+      });
+
+      mock.emitEvent({
+        type: "message",
+        channel: "D01",
+        channel_type: "im",
+        user: "U1",
+        ts: "200.1",
+        text: "2件目",
+      });
+      await waitFor(() => mock.posted.length === 2);
+      expect(mock.posted[1]).toEqual({
+        channel: "D01",
+        thread_ts: "200.1",
+        text: "remove失敗でも完了",
+      });
+
+      await waitFor(
+        () => mock.reactionCalls.filter((c) => c.method === "reactions.remove").length === 2,
+      );
+
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+
+      const logText = readFileSync(logPath, "utf8");
+      expect(logText).toContain("WARN: reactions.add 失敗");
+      expect(logText).toContain("WARN: reactions.remove 失敗");
+    });
+  });
+
+  test("実行中とキュー待ち中に SIGTERM を受けても受付時に付けた eyes リアクションを解除して終了する", async () => {
+    const w = setupWorld(cleanups, {
+      "1": { code: 0, sleepMs: 5000, stdout: "aborted" },
+    });
+    const modelsFile = join(w.root, "models.yaml");
+    writeFileSync(modelsFile, "roles:\n  impl: [claude]\n");
+    process.env.AUTOPILOT_MODELS = modelsFile;
+
+    const mock = createMockSlackServer({});
+    w.servers.push(mock.srv);
+    process.env.SLACK_API_BASE_URL = mock.baseUrl;
+    process.env.SLACK_BOT_TOKEN = "xoxb-spiffe";
+    process.env.SLACK_APP_TOKEN = "xapp-spiffe";
+
+    const cfg = parseSlackBotConfig(
+      JSON.stringify({ name: "reaction-cleanup-sigterm-bot", soulFile: w.soul }),
+    );
+    await withTestSlackBot(cfg, async (botPromise) => {
+      await waitFor(() => mock.wsClients.size === 1);
+
+      // 1 件目が実行開始し、同じスレッドの 2 件目はキューで待機状態になる
+      mock.emitEvent({
+        type: "message",
+        channel: "D01",
+        channel_type: "im",
+        user: "U1",
+        ts: "100.1",
+        text: "first",
+      });
+      await waitFor(() => w.readCalls().length === 1);
+      mock.emitEvent({
+        type: "message",
+        channel: "D01",
+        channel_type: "im",
+        user: "U1",
+        ts: "100.2",
+        thread_ts: "100.1",
+        text: "queued second",
+      });
+
+      // 2 件目も受付時点で eyes が付いている
+      await waitFor(
+        () =>
+          Boolean(mock.activeReactions.get("D01:100.1")?.has("eyes")) &&
+          Boolean(mock.activeReactions.get("D01:100.2")?.has("eyes")),
+      );
+
+      process.emit("SIGTERM", "SIGTERM");
+      expect(await botPromise).toBe(0);
+
+      // 未実行の 2 件目も含めてすべての eyes リアクションが解除されて終了する
+      expect(w.readCalls()).toHaveLength(1);
+      expect(mock.activeReactions.size).toBe(0);
+      expect(mock.reactionCalls.filter((c) => c.method === "reactions.remove")).toHaveLength(2);
+    });
+  });
 });

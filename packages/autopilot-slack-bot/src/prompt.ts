@@ -293,6 +293,9 @@ function formatEventSection(event: SlackEvent, maxSectionBytes = DEFAULT_EVENT_M
       {
         type: event.type,
         channel: event.channel,
+        ...(typeof event.channel_type === "string" && event.channel_type
+          ? { channel_type: event.channel_type }
+          : {}),
         thread_ts: event.thread_ts ?? null,
         ts: event.ts,
         user: event.user ?? null,
