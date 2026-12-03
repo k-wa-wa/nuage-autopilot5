@@ -326,6 +326,12 @@ describe("全エージェント共通のルール（home/）", () => {
     expect(rules).toContain("機密情報");
   });
 
+  test("PR・Issue の案内形式は owner/repo#番号 に統一する", () => {
+    expect(rules).toContain("owner/repo#番号");
+    expect(skill).toContain("owner/repo#番号");
+    expect(skill).not.toContain("PR の URL");
+  });
+
   test("スキルは実在するコマンドとファイルだけを案内する", () => {
     expect(skill).toContain("autopilot-run");
     for (const f of ["request.md", "inbox.md", "status", "result.md", "run.log"]) {
