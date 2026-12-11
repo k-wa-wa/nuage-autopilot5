@@ -122,7 +122,7 @@
                   owner=""
                   for arg in "\$@"; do
                     case "\$arg" in
-                      -R) ;;
+                      -h|-R|-hR|-Rh) ;;
                       --) ;;
                       -*) echo "unexpected chown option: \$arg" >&2; exit 1 ;;
                       *)
@@ -215,8 +215,13 @@
                   assert_installed ".claude/skills"
                   assert_installed ".gemini/config/skills"
                   assert_installed ".agents/skills"
-                  grep -qF -- "-R testuser:users -- " "$chown_log" || {
-                    echo "ERROR: chown -R testuser:users が呼ばれていない" >&2
+                  grep -qF -- "-hR -- testuser:users " "$chown_log" || {
+                    echo "ERROR: chown -hR -- testuser:users が呼ばれていない" >&2
+                    cat "$chown_log" >&2
+                    exit 1
+                  }
+                  grep -qF -- "-h -- testuser:users $test_home/.claude/skills" "$chown_log" || {
+                    echo "ERROR: 祖先ディレクトリへの chown -h が呼ばれていない" >&2
                     cat "$chown_log" >&2
                     exit 1
                   }
@@ -272,6 +277,36 @@
                   assert_installed ".claude/skills"
                   assert_installed ".gemini/config/skills"
                   assert_installed ".agents/skills"
+
+                  # シナリオ E: 祖先またはスキル置き場が symlink の場合は拒否し、リンク先を変更しない
+                  protected_target="$work/protected_target"
+                  mkdir -p "$protected_target"
+                  chmod 0755 "$protected_target"
+                  rm -rf "$test_home/.claude/skills"
+                  ln -s "$protected_target" "$test_home/.claude/skills"
+                  if run_activate 2>/dev/null; then
+                    echo "ERROR: symlink のスキル置き場を拒否しなかった" >&2
+                    exit 1
+                  fi
+                  [ "$(stat -c '%a' "$protected_target")" = "755" ] || {
+                    echo "ERROR: symlink 先のパーミッションが変更された" >&2
+                    exit 1
+                  }
+                  if [ -e "$protected_target/autopilot" ]; then
+                    echo "ERROR: symlink 先へスキルが配置された" >&2
+                    exit 1
+                  fi
+
+                  rm -rf "$test_home/.claude"
+                  ln -s "$protected_target" "$test_home/.claude"
+                  if run_activate 2>/dev/null; then
+                    echo "ERROR: symlink の祖先ディレクトリを拒否しなかった" >&2
+                    exit 1
+                  fi
+                  [ "$(stat -c '%a' "$protected_target")" = "755" ] || {
+                    echo "ERROR: 祖先 symlink 先のパーミッションが変更された" >&2
+                    exit 1
+                  }
 
                   touch "$out"
                 '';

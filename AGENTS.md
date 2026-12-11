@@ -11,11 +11,12 @@ bun run check
 bun test
 ```
 
-nix 関連ファイルを変更したら、フォーマットとビルドを確認する。
+nix 関連ファイルを変更したら、フォーマット・ビルド・チェックを確認する。
 
 ```bash
 nix run nixpkgs#nixfmt-tree -- ./nix ./flake.nix
 nix build path:.#autopilot-run
+nix flake check
 ```
 
 ## 2. テスト
