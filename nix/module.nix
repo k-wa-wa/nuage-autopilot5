@@ -1,7 +1,8 @@
 # エージェントが動くホストに autopilot を入れる NixOS モジュール。
 #
 # - autopilot-run を PATH に入れる。
-# - home/ の共通ルールとスキルを、各エージェント CLI がホーム全体で読む場所へ symlink する。
+# - home/ の共通ルールを、各エージェント CLI がホーム全体で読む場所へ symlink し、
+#   home/skills/ のスキルを各エージェントのスキル置き場へ実体ファイルとしてコピー配置する。
 #   リポジトリの .agents/skills ではそのリポジトリでしか効かないため、ホーム側に置く。
 #   共通ルールの後ろには、ホストが渡すルール (extraRules) を足す。
 #   codex のルールには、最後に home/codex.md を足す。
@@ -47,7 +48,9 @@ let
     };
   };
 
-  skillNames = builtins.attrNames (builtins.readDir skills);
+  skillNames = builtins.attrNames (
+    lib.filterAttrs (_: type: type == "directory") (builtins.readDir skills)
+  );
 
   # 書き間違いは実行時ではなくビルド時に落とす (autoUpgrade が失敗として見える)。
   checkedModels = pkgs.runCommand "autopilot5-models.yaml" { } ''
@@ -72,8 +75,122 @@ let
     in
     # エージェントの認証情報も入る場所なので、本人以外は読めないようにする。
     map (d: "d ${home}/${d} 0700 ${cfg.user} ${group} -") dirs
-    ++ [ "L+ ${home}/${t.rules} - - - - ${if agent == "codex" then codexRules else rules}" ]
-    ++ map (s: "L+ ${home}/${t.skills}/${s} - - - - ${skills}/${s}") skillNames;
+    ++ [ "L+ ${home}/${t.rules} - - - - ${if agent == "codex" then codexRules else rules}" ];
+
+  ownerGroup = "${cfg.user}:${group}";
+
+  # symlink 解決先が /nix/store になると agy 1.5.29+ の境界チェックで読めなくなるため、
+  # スキルは一時ディレクトリへ実体コピー・権限設定したうえで差し替える。
+  skillSyncScriptFor =
+    agent:
+    let
+      t = targets.${agent};
+      skillsDir = "${home}/${t.skills}";
+      homeArg = lib.escapeShellArg home;
+      skillsDirArg = lib.escapeShellArg skillsDir;
+      ownerGroupArg = lib.escapeShellArg ownerGroup;
+      homeCheck = ''
+        (
+          set -eu
+          home_dir=${homeArg}
+          if [ ! -d "$home_dir" ]; then
+            echo "autopilot5: home directory missing or not a directory: $home_dir" >&2
+            exit 1
+          fi
+        )
+      '';
+      dirCommands = lib.concatMapStringsSep "\n" (
+        d:
+        let
+          dirPath = lib.escapeShellArg "${home}/${d}";
+        in
+        ''
+          (
+            set -eu
+            dir=${dirPath}
+            if [ -L "$dir" ]; then
+              echo "autopilot5: refusing symlink directory: $dir" >&2
+              exit 1
+            fi
+            if [ ! -e "$dir" ]; then
+              mkdir -m 0700 -- "$dir"
+            elif [ ! -d "$dir" ]; then
+              echo "autopilot5: expected directory, found non-directory: $dir" >&2
+              exit 1
+            fi
+            chown -h -- ${ownerGroupArg} "$dir"
+            if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+              echo "autopilot5: refusing symlink or non-directory: $dir" >&2
+              exit 1
+            fi
+            chmod 0700 -- "$dir"
+          )
+        ''
+      ) (ancestors t.skills);
+      skillCommands = lib.concatMapStringsSep "\n" (
+        s:
+        let
+          srcDir = lib.escapeShellArg "${skills}/${s}/.";
+          dstPath = lib.escapeShellArg "${skillsDir}/${s}";
+        in
+        ''
+          (
+            set -eu
+            skills_dir=${skillsDirArg}
+            dst=${dstPath}
+            tmp=""
+            old=""
+            cleanup() {
+              if [ -n "$tmp" ]; then
+                rm -rf -- "$tmp"
+              fi
+              if [ -n "$old" ]; then
+                chmod -R u+rwX -- "$old" 2>/dev/null || true
+                rm -rf -- "$old"
+              fi
+            }
+            trap cleanup EXIT
+
+            if [ -L "$skills_dir" ] || [ ! -d "$skills_dir" ]; then
+              echo "autopilot5: refusing symlink or missing skills directory: $skills_dir" >&2
+              exit 1
+            fi
+
+            tmp="$(mktemp -d "$skills_dir/.autopilot5-tmp.XXXXXX")"
+            cp -RL --no-preserve=ownership -- ${srcDir} "$tmp"
+            chmod -R u+w,go-rwx -- "$tmp"
+            chown -hR -- ${ownerGroupArg} "$tmp"
+
+            if [ -L "$dst" ]; then
+              rm -f -- "$dst"
+              mv -T -- "$tmp" "$dst"
+              tmp=""
+            elif [ -d "$dst" ]; then
+              old="$(mktemp -d "$skills_dir/.autopilot5-old.XXXXXX")"
+              mv -T -- "$dst" "$old/dir"
+              if ! mv -T -- "$tmp" "$dst"; then
+                mv -T -- "$old/dir" "$dst" || true
+                rmdir -- "$old" || true
+                old=""
+                exit 1
+              fi
+              tmp=""
+              chmod -R u+rwX -- "$old" 2>/dev/null || true
+              rm -rf -- "$old"
+              old=""
+            elif [ -e "$dst" ]; then
+              rm -f -- "$dst"
+              mv -T -- "$tmp" "$dst"
+              tmp=""
+            else
+              mv -T -- "$tmp" "$dst"
+              tmp=""
+            fi
+          )
+        ''
+      ) skillNames;
+    in
+    homeCheck + "\n" + dirCommands + "\n" + skillCommands;
 
   checkedTaskConfig =
     name: task:
@@ -476,6 +593,11 @@ in
       "d ${home}/.local/bin 0755 ${cfg.user} ${group} -"
       "L+ ${home}/.local/bin/gh - - - - ${cfg.package}/bin/safe-gh"
     ];
+
+    system.activationScripts.autopilot5Skills = {
+      deps = [ "users" ];
+      text = lib.concatMapStringsSep "\n" skillSyncScriptFor cfg.agents;
+    };
 
     systemd.user.services =
       lib.mapAttrs' (
