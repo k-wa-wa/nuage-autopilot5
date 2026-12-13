@@ -77,6 +77,9 @@ let
     map (d: "d ${home}/${d} 0700 ${cfg.user} ${group} -") dirs
     ++ [ "L+ ${home}/${t.rules} - - - - ${if agent == "codex" then codexRules else rules}" ];
 
+  skillDirs = map (a: targets.${a}.skills) cfg.agents;
+  skillParentDirs = lib.unique (lib.concatMap ancestors skillDirs);
+
   checkedTaskConfig =
     name: task:
     let
@@ -480,56 +483,40 @@ in
     ];
 
     # symlink 解決先が /nix/store になると agy 1.5.29+ の境界チェックで読めなくなるため、
-    # スキルは一時ディレクトリへ実体コピー・権限設定したうえで差し替える。
+    # スキルは利用者権限で一時ディレクトリへ実体コピー・権限設定したうえで差し替える。
     system.activationScripts.autopilot5Skills = {
       deps = [ "users" ];
       text = ''
-        (
-          set -eu
-          home_dir=${lib.escapeShellArg home}
-          owner=${lib.escapeShellArg "${cfg.user}:${group}"}
-          tmp="" old=""
-          cleanup() {
-            [ -z "$tmp" ] || rm -rf -- "$tmp"
-            [ -z "$old" ] || { chmod -R u+rwX -- "$old" 2>/dev/null || true; rm -rf -- "$old"; }
-          }
-          trap cleanup EXIT
-          [ -d "$home_dir" ] || { echo "autopilot5: missing home: $home_dir" >&2; exit 1; }
-          for rel in ${
-            lib.escapeShellArgs (lib.unique (lib.concatMap (a: ancestors targets.${a}.skills) cfg.agents))
-          }; do
-            d="$home_dir/$rel"
-            [ ! -L "$d" ] || { echo "autopilot5: refusing symlink: $d" >&2; exit 1; }
-            [ -e "$d" ] || mkdir -m 0700 -- "$d"
-            [ ! -L "$d" ] && [ -d "$d" ] || { echo "autopilot5: not a directory: $d" >&2; exit 1; }
-            chown -h -- "$owner" "$d"
-            [ ! -L "$d" ] && [ -d "$d" ] || { echo "autopilot5: refusing symlink: $d" >&2; exit 1; }
-            chmod 0700 -- "$d"
+        setpriv --reuid=${lib.escapeShellArg cfg.user} --regid=${lib.escapeShellArg group} --init-groups -- \
+          ${pkgs.bash}/bin/bash -eu -s -- ${lib.escapeShellArg home} ${lib.escapeShellArg "${skills}"} <<'EOF'
+        home_dir="$1" skills_src="$2" tmp="" old=""
+        cleanup() { [ -z "$tmp" ] || rm -rf -- "$tmp"; [ -z "$old" ] || { chmod -R u+rwX -- "$old" 2>/dev/null || true; rm -rf -- "$old"; }; }
+        trap cleanup EXIT
+        [ -d "$home_dir" ] || { echo "autopilot5: missing home: $home_dir" >&2; exit 1; }
+        for rel in ${lib.escapeShellArgs skillParentDirs}; do
+          d="$home_dir/$rel"
+          [ ! -L "$d" ] && { [ -e "$d" ] || mkdir -m 0700 -- "$d"; } && [ ! -L "$d" ] && [ -d "$d" ] || { echo "autopilot5: invalid dir: $d" >&2; exit 1; }
+          chmod 0700 -- "$d"
+        done
+        for rel in ${lib.escapeShellArgs skillDirs}; do
+          sdir="$home_dir/$rel"
+          for s in ${lib.escapeShellArgs skillNames}; do
+            dst="$sdir/$s"
+            tmp="$(mktemp -d "$sdir/.autopilot5-tmp.XXXXXX")"
+            cp -RL --no-preserve=ownership -- "$skills_src/$s/." "$tmp"
+            chmod -R u+w,go-rwx -- "$tmp"
+            if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+              old="$(mktemp -d "$sdir/.autopilot5-old.XXXXXX")"
+              mv -T -- "$dst" "$old/dir"
+              mv -T -- "$tmp" "$dst" || { mv -T -- "$old/dir" "$dst" || true; exit 1; }
+              tmp=""
+              chmod -R u+rwX -- "$old" 2>/dev/null || true; rm -rf -- "$old"; old=""
+            else
+              rm -f -- "$dst"; mv -T -- "$tmp" "$dst"; tmp=""
+            fi
           done
-          for rel in ${lib.escapeShellArgs (map (a: targets.${a}.skills) cfg.agents)}; do
-            sdir="$home_dir/$rel"
-            for s in ${lib.escapeShellArgs skillNames}; do
-              dst="$sdir/$s"
-              tmp="$(mktemp -d "$sdir/.autopilot5-tmp.XXXXXX")"
-              cp -RL --no-preserve=ownership -- ${lib.escapeShellArg "${skills}"}/"$s/." "$tmp"
-              chmod -R u+w,go-rwx -- "$tmp"
-              chown -hR -- "$owner" "$tmp"
-              if [ -d "$dst" ] && [ ! -L "$dst" ]; then
-                old="$(mktemp -d "$sdir/.autopilot5-old.XXXXXX")"
-                mv -T -- "$dst" "$old/dir"
-                mv -T -- "$tmp" "$dst" || { mv -T -- "$old/dir" "$dst" || true; exit 1; }
-                tmp=""
-                chmod -R u+rwX -- "$old" 2>/dev/null || true
-                rm -rf -- "$old"
-                old=""
-              else
-                rm -f -- "$dst"
-                mv -T -- "$tmp" "$dst"
-                tmp=""
-              fi
-            done
-          done
-        )
+        done
+        EOF
       '';
     };
 
