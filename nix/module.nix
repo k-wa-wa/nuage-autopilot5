@@ -77,121 +77,6 @@ let
     map (d: "d ${home}/${d} 0700 ${cfg.user} ${group} -") dirs
     ++ [ "L+ ${home}/${t.rules} - - - - ${if agent == "codex" then codexRules else rules}" ];
 
-  ownerGroup = "${cfg.user}:${group}";
-
-  # symlink 解決先が /nix/store になると agy 1.5.29+ の境界チェックで読めなくなるため、
-  # スキルは一時ディレクトリへ実体コピー・権限設定したうえで差し替える。
-  skillSyncScriptFor =
-    agent:
-    let
-      t = targets.${agent};
-      skillsDir = "${home}/${t.skills}";
-      homeArg = lib.escapeShellArg home;
-      skillsDirArg = lib.escapeShellArg skillsDir;
-      ownerGroupArg = lib.escapeShellArg ownerGroup;
-      homeCheck = ''
-        (
-          set -eu
-          home_dir=${homeArg}
-          if [ ! -d "$home_dir" ]; then
-            echo "autopilot5: home directory missing or not a directory: $home_dir" >&2
-            exit 1
-          fi
-        )
-      '';
-      dirCommands = lib.concatMapStringsSep "\n" (
-        d:
-        let
-          dirPath = lib.escapeShellArg "${home}/${d}";
-        in
-        ''
-          (
-            set -eu
-            dir=${dirPath}
-            if [ -L "$dir" ]; then
-              echo "autopilot5: refusing symlink directory: $dir" >&2
-              exit 1
-            fi
-            if [ ! -e "$dir" ]; then
-              mkdir -m 0700 -- "$dir"
-            elif [ ! -d "$dir" ]; then
-              echo "autopilot5: expected directory, found non-directory: $dir" >&2
-              exit 1
-            fi
-            chown -h -- ${ownerGroupArg} "$dir"
-            if [ -L "$dir" ] || [ ! -d "$dir" ]; then
-              echo "autopilot5: refusing symlink or non-directory: $dir" >&2
-              exit 1
-            fi
-            chmod 0700 -- "$dir"
-          )
-        ''
-      ) (ancestors t.skills);
-      skillCommands = lib.concatMapStringsSep "\n" (
-        s:
-        let
-          srcDir = lib.escapeShellArg "${skills}/${s}/.";
-          dstPath = lib.escapeShellArg "${skillsDir}/${s}";
-        in
-        ''
-          (
-            set -eu
-            skills_dir=${skillsDirArg}
-            dst=${dstPath}
-            tmp=""
-            old=""
-            cleanup() {
-              if [ -n "$tmp" ]; then
-                rm -rf -- "$tmp"
-              fi
-              if [ -n "$old" ]; then
-                chmod -R u+rwX -- "$old" 2>/dev/null || true
-                rm -rf -- "$old"
-              fi
-            }
-            trap cleanup EXIT
-
-            if [ -L "$skills_dir" ] || [ ! -d "$skills_dir" ]; then
-              echo "autopilot5: refusing symlink or missing skills directory: $skills_dir" >&2
-              exit 1
-            fi
-
-            tmp="$(mktemp -d "$skills_dir/.autopilot5-tmp.XXXXXX")"
-            cp -RL --no-preserve=ownership -- ${srcDir} "$tmp"
-            chmod -R u+w,go-rwx -- "$tmp"
-            chown -hR -- ${ownerGroupArg} "$tmp"
-
-            if [ -L "$dst" ]; then
-              rm -f -- "$dst"
-              mv -T -- "$tmp" "$dst"
-              tmp=""
-            elif [ -d "$dst" ]; then
-              old="$(mktemp -d "$skills_dir/.autopilot5-old.XXXXXX")"
-              mv -T -- "$dst" "$old/dir"
-              if ! mv -T -- "$tmp" "$dst"; then
-                mv -T -- "$old/dir" "$dst" || true
-                rmdir -- "$old" || true
-                old=""
-                exit 1
-              fi
-              tmp=""
-              chmod -R u+rwX -- "$old" 2>/dev/null || true
-              rm -rf -- "$old"
-              old=""
-            elif [ -e "$dst" ]; then
-              rm -f -- "$dst"
-              mv -T -- "$tmp" "$dst"
-              tmp=""
-            else
-              mv -T -- "$tmp" "$dst"
-              tmp=""
-            fi
-          )
-        ''
-      ) skillNames;
-    in
-    homeCheck + "\n" + dirCommands + "\n" + skillCommands;
-
   checkedTaskConfig =
     name: task:
     let
@@ -594,9 +479,58 @@ in
       "L+ ${home}/.local/bin/gh - - - - ${cfg.package}/bin/safe-gh"
     ];
 
+    # symlink 解決先が /nix/store になると agy 1.5.29+ の境界チェックで読めなくなるため、
+    # スキルは一時ディレクトリへ実体コピー・権限設定したうえで差し替える。
     system.activationScripts.autopilot5Skills = {
       deps = [ "users" ];
-      text = lib.concatMapStringsSep "\n" skillSyncScriptFor cfg.agents;
+      text = ''
+        (
+          set -eu
+          home_dir=${lib.escapeShellArg home}
+          owner=${lib.escapeShellArg "${cfg.user}:${group}"}
+          tmp="" old=""
+          cleanup() {
+            [ -z "$tmp" ] || rm -rf -- "$tmp"
+            [ -z "$old" ] || { chmod -R u+rwX -- "$old" 2>/dev/null || true; rm -rf -- "$old"; }
+          }
+          trap cleanup EXIT
+          [ -d "$home_dir" ] || { echo "autopilot5: missing home: $home_dir" >&2; exit 1; }
+          for rel in ${
+            lib.escapeShellArgs (lib.unique (lib.concatMap (a: ancestors targets.${a}.skills) cfg.agents))
+          }; do
+            d="$home_dir/$rel"
+            [ ! -L "$d" ] || { echo "autopilot5: refusing symlink: $d" >&2; exit 1; }
+            [ -e "$d" ] || mkdir -m 0700 -- "$d"
+            [ ! -L "$d" ] && [ -d "$d" ] || { echo "autopilot5: not a directory: $d" >&2; exit 1; }
+            chown -h -- "$owner" "$d"
+            [ ! -L "$d" ] && [ -d "$d" ] || { echo "autopilot5: refusing symlink: $d" >&2; exit 1; }
+            chmod 0700 -- "$d"
+          done
+          for rel in ${lib.escapeShellArgs (map (a: targets.${a}.skills) cfg.agents)}; do
+            sdir="$home_dir/$rel"
+            for s in ${lib.escapeShellArgs skillNames}; do
+              dst="$sdir/$s"
+              tmp="$(mktemp -d "$sdir/.autopilot5-tmp.XXXXXX")"
+              cp -RL --no-preserve=ownership -- ${lib.escapeShellArg "${skills}"}/"$s/." "$tmp"
+              chmod -R u+w,go-rwx -- "$tmp"
+              chown -hR -- "$owner" "$tmp"
+              if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+                old="$(mktemp -d "$sdir/.autopilot5-old.XXXXXX")"
+                mv -T -- "$dst" "$old/dir"
+                mv -T -- "$tmp" "$dst" || { mv -T -- "$old/dir" "$dst" || true; exit 1; }
+                tmp=""
+                chmod -R u+rwX -- "$old" 2>/dev/null || true
+                rm -rf -- "$old"
+                old=""
+              else
+                rm -f -- "$dst"
+                mv -T -- "$tmp" "$dst"
+                tmp=""
+              fi
+            done
+          done
+        )
+      '';
     };
 
     systemd.user.services =
