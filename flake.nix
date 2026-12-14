@@ -29,6 +29,13 @@
             pkgs.gitleaks
           ];
         };
+
+        checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          import ./nix/checks.nix {
+            inherit pkgs system nixpkgs;
+            autopilotPackage = self.packages.${system}.autopilot-run;
+          }
+        );
       }
     )
     // {
