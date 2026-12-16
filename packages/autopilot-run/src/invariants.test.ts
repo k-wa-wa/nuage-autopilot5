@@ -360,6 +360,7 @@ describe("全エージェント共通のルール（home/）", () => {
     const codex = readFileSync(join(home, "codex.md"), "utf8");
     expect(codex).not.toMatch(/sleep\s+\d+/);
     expect(codex).toContain("write_stdin");
+    expect(codex).toMatch(/最大\s*5\s*分/);
     expect(codex).toContain("autopilot-run status");
     expect(codex).toContain("終了まで見届け");
     expect(codex).toContain("報告");
