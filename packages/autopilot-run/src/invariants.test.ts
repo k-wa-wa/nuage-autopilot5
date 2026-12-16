@@ -356,10 +356,27 @@ describe("全エージェント共通のルール（home/）", () => {
     expect(skill).toMatch(/^---\nname: autopilot\ndescription: .+\n---/);
   });
 
-  test("codex は終了で起こされないため、任せた後は終わるまで見届ける", () => {
+  test("codex は終了で起こされないため、write_stdin で最大5分ずつ終了まで見届け、毎分の sleep ポーリングはしない", () => {
     const codex = readFileSync(join(home, "codex.md"), "utf8");
-    expect(codex).toContain("ターンを終えずに終わるまで見届ける");
+    expect(codex).not.toMatch(/sleep\s+\d+/);
+    expect(codex).toContain("write_stdin");
+    expect(codex).toContain("空入力");
+    expect(codex).toContain("yield_time_ms");
+    expect(codex).toContain("300000");
+    expect(codex).toContain("同じセッションで待機を続ける");
     expect(codex).toContain("autopilot-run status");
+    expect(codex).toContain("完了報告までターンを終えずに終わるまで見届ける");
+    expect(codex).toContain("スキルの「2. 終わって起こされたら」のとおりに報告し");
+  });
+
+  test("codex の調査完了基準は実測・失敗時の確認・実測と推測の区別・権限と本番制約の維持を含む", () => {
+    const codex = readFileSync(join(home, "codex.md"), "utf8");
+    expect(codex).toContain("提案する方法も含めて回答前に実際に試す");
+    expect(codex).toContain("ソースや公式資料を読んだだけで動作確認済みとしない");
+    expect(codex).toContain("正常系だけでなく判断に影響する失敗時の挙動も確かめる");
+    expect(codex).toContain("本番に効く操作や権限外の操作は行わない");
+    expect(codex).toContain("実測と推測を区別して書く");
+    expect(codex).toContain("必要なら調べる");
   });
 });
 
