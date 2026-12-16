@@ -365,6 +365,7 @@ describe("全エージェント共通のルール（home/）", () => {
     expect(codex).toContain("300000");
     expect(codex).toContain("同じセッションで待機を続ける");
     expect(codex).toContain("autopilot-run status");
+    expect(codex).toContain("exec_command");
     expect(codex).toContain("完了報告までターンを終えずに終わるまで見届ける");
     expect(codex).toContain("スキルの「2. 終わって起こされたら」のとおりに報告し");
   });
@@ -376,7 +377,8 @@ describe("全エージェント共通のルール（home/）", () => {
     expect(codex).toContain("正常系だけでなく判断に影響する失敗時の挙動も確かめる");
     expect(codex).toContain("本番に効く操作や権限外の操作は行わない");
     expect(codex).toContain("実測と推測を区別して書く");
-    expect(codex).toContain("必要なら調べる");
+    expect(codex).toContain("「必要なら調べる」");
+    expect(codex).toMatch(/必要なら調べる[^。]*で返さない/);
   });
 });
 
