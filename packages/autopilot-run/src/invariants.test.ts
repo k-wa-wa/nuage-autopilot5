@@ -368,6 +368,8 @@ describe("全エージェント共通のルール（home/）", () => {
     expect(codex).not.toContain("running: yes");
     expect(codex).toContain("running: <PID>");
     expect(codex).toContain("running: no");
+    const mainTs = readFileSync(join(SRC, "main.ts"), "utf8");
+    expect(mainTs).toMatch(/running: \$\{pid \?\? "no"\}/);
     expect(codex).toContain("exec_command");
     expect(codex).toContain("完了報告までターンを終えずに終わるまで見届ける");
     expect(codex).toContain("スキルの「2. 終わって起こされたら」のとおりに報告し");

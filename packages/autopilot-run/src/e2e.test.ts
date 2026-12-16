@@ -337,6 +337,29 @@ describe("起動前の確認", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "status は実行中に running: <PID> を返す",
+    async () => {
+      setup();
+      env.world.scripts({ claude: { implement: ["hang"] }, agy: { review: ["say:指摘なし"] } });
+      const p = spawnMain(["--local", "--impl", "claude", "--reviewers", "agy"], {
+        cwd: env.repo.work,
+        world: env.world,
+        home: env.home,
+      });
+
+      const gcFile = join(env.world.stateDir, "grandchild.pid");
+      for (let i = 0; i < 200 && !existsSync(gcFile); i++) await Bun.sleep(50);
+
+      const r = await main(["status"]);
+      expect(r.stdout).toMatch(/^status: .+\nrunning: \d+\n$/);
+
+      await main(["stop"]);
+      await p.exited;
+    },
+    TIMEOUT,
+  );
 });
 
 describe("stop", () => {
