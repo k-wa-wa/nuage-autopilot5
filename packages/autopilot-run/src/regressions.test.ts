@@ -641,3 +641,33 @@ describe("要約担当が gh pr edit --body で PR 本文を上書きし、実�
     expect(promptWithoutPr).not.toContain("gh pr comment");
   });
 });
+
+describe("要約担当がシェル経由で result.md を書いてバッククォートを展開し、さらに二重投稿した (issue #29)", () => {
+  test("要約プロンプトはファイル編集機能での作成・投稿前の読み直し・1回のみの投稿と --edit-last での編集・history 除外を指示する", () => {
+    const withPr = prompts.summarize("base123", 29, "done", ".autopilot/request.md");
+    expect(withPr).toContain(
+      ".autopilot/result.md はファイル編集の機能で書き、シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない",
+    );
+    expect(withPr).toContain(
+      "投稿の前に .autopilot/result.md を読み直し、語の欠けや意図しないコマンド出力の混入が無いことを確かめる",
+    );
+    expect(withPr).toContain("投稿は 1 回だけにする");
+    expect(withPr).toContain("gh pr comment 29 --edit-last --body-file .autopilot/result.md");
+    expect(withPr).toContain(
+      ".autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない",
+    );
+    expect(withPr).toContain(
+      "run.log には過去の実行分も残るため、最後の `start impl=` の行より後だけを今回の実行の結果として扱う",
+    );
+    expect(withPr).toContain("今回行っていないレビューやゲートは「なし」と書く");
+    expect(withPr).not.toContain("gh pr edit");
+
+    const withoutPr = prompts.summarize("base123", null, "done", ".autopilot/request.md");
+    expect(withoutPr).toContain(
+      "完了の前に .autopilot/result.md を読み直し、語の欠けや意図しないコマンド出力の混入が無いことを確かめる",
+    );
+    expect(withoutPr).not.toContain("PR #");
+    expect(withoutPr).not.toContain("gh pr comment");
+    expect(withoutPr).not.toContain("gh pr edit");
+  });
+});

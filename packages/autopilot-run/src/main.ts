@@ -225,9 +225,8 @@ async function main(argv: string[]): Promise<number> {
 
   await excludeStateDir(root);
   writeFileSync(state.file("run.pid"), String(process.pid));
-  // 前回の要約や人間引き継ぎを窓口が読み違えないよう、始める前に消す。
-  rmSync(state.file("result.md"), { force: true });
-  rmSync(state.file("needs-human.md"), { force: true });
+  // 前回の要約やレビュー結果等を退避し、今回の実行・要約に混ざらないようにする。
+  state.archivePreviousRun();
 
   const stop = () => {
     killAll();
