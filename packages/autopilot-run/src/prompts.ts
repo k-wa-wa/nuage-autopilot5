@@ -7,7 +7,7 @@ const AUTONOMOUS_RULES = `人間は不在なので質問しない。
 禁止: PR のマージ、Issue・PR のクローズ、既定ブランチへの push、.autopilot/ のコミット、機密情報（APIキー・秘密鍵・未暗号化 SOPS 等）のコミットや Issue・PR への投稿。`;
 
 const FILE_EDIT_RULES = `ファイルへの書き込みや長い文章（PR 本文・コミットメッセージ等）の作成にはファイル編集の機能を使い、シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない。
-コマンドへ長文を渡すときも、ファイル編集の機能で書いたファイルを --body-file や -F 等で渡す（作業ツリーに一時ファイルを作った場合は使い終えたら消す）。`;
+コマンドへ長文を渡すときも、ファイル編集の機能で .autopilot/ 配下に書いた一時ファイル（例: .autopilot/pr-body.md・.autopilot/commit-msg.txt）を --body-file や -F 等で渡す。`;
 
 const RULES = `あなたは自律実行の担当である。${AUTONOMOUS_RULES}
 迷ったら妥当な方を選び、判断と理由を .autopilot/decisions.md に追記する。
@@ -281,6 +281,6 @@ ${specPath}・decisions.md・review-*.md・gate-*.md・spec-review-*.md・needs-
 内容: 仕様の要点 / 何をしたか / 主な判断とその理由 / 見送った指摘 / 人間の判断が必要なこと。needs-human.md の理由や、ゲートの判定不能・実行失敗なども確認し、判断が必要なことが無ければ「なし」と書く。短く。
 仕様の要点として、依頼および ${specPath} から何を実現したか（仕様未確定の場合はその旨と仕様案の要点）を書く。
 レビュー結果について、仕様レビューとコードレビューそれぞれの担当（CLI・モデル）、判定（must あり / なし）、must / should の件数、主な指摘を書く。
-gate-src-*.md は手順書なので結果と混同しない。.autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない。run.log と照合して今回の実行の結果だけを扱う。
+gate-src-*.md は手順書なので結果と混同しない。.autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない。run.log には過去の実行分も残るため、最後の \`start impl=\` の行より後だけを今回の実行の結果として扱う。今回行っていないレビューやゲートは「なし」と書く。
 ゲート結果について、ゲートごとの判定と担当（CLI・モデル）を書く（対象外・判定不能もその旨を書く）。${verifyStep}${commentStep}`;
 }

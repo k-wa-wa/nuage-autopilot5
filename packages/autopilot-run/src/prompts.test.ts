@@ -59,6 +59,7 @@ describe("プロンプト", () => {
     for (const p of [all.implement, all.fix, all.summarize, all.spec, specFixPrompt]) {
       expect(p).toContain("ファイル編集の機能を使い");
       expect(p).toContain("シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない");
+      expect(p).toContain(".autopilot/ 配下に書いた一時ファイル");
       expect(p).toContain("--body-file や -F 等で渡す");
     }
     for (const p of [all.review, all.specReview, all.gate]) {
@@ -231,6 +232,10 @@ describe("プロンプト", () => {
     expect(all.summarize).toContain(
       ".autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない",
     );
+    expect(all.summarize).toContain(
+      "run.log には過去の実行分も残るため、最後の `start impl=` の行より後だけを今回の実行の結果として扱う",
+    );
+    expect(all.summarize).toContain("今回行っていないレビューやゲートは「なし」と書く");
     expect(all.summarize).toContain("仕様の要点");
     expect(all.summarize).toContain("仕様レビューとコードレビューそれぞれの担当（CLI・モデル）");
     expect(all.summarize).toContain("判定（must あり / なし）");

@@ -656,6 +656,10 @@ describe("要約担当がシェル経由で result.md を書いてバックク�
     expect(withPr).toContain(
       ".autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない",
     );
+    expect(withPr).toContain(
+      "run.log には過去の実行分も残るため、最後の `start impl=` の行より後だけを今回の実行の結果として扱う",
+    );
+    expect(withPr).toContain("今回行っていないレビューやゲートは「なし」と書く");
     expect(withPr).not.toContain("gh pr edit");
 
     const withoutPr = prompts.summarize("base123", null, "done", ".autopilot/request.md");

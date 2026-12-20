@@ -34,7 +34,7 @@ import { join } from "node:path";
 
 export const STATE_DIR = ".autopilot";
 
-const ARCHIVE_EXACT = new Set(["result.md", "needs-human.md"]);
+const ARCHIVE_EXACT = new Set(["result.md", "needs-human.md", "pr-body.md", "commit-msg.txt"]);
 const ARCHIVE_PATTERNS = [
   /^review-.*\.md$/,
   /^spec-review-.*\.md$/,

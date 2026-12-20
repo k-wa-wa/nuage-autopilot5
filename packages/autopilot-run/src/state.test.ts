@@ -83,6 +83,8 @@ describe("State", () => {
     const archivedTargets = [
       "result.md",
       "needs-human.md",
+      "pr-body.md",
+      "commit-msg.txt",
       "review-1-claude.md",
       "review-2-agy.md",
       "spec-review-1-claude.md",

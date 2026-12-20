@@ -853,7 +853,9 @@ describe("バッククォートを含む要約投稿と前回実行結果の分�
   );
 
   test(
-    "バッククォートやシェル構文を含む result.md が語句欠落やコマンド実行なしで 1 回だけ PR コメントに投稿される",
+    // 本物のエージェント CLI は呼ばない規約のため、プロンプトの指示自体は prompts.test.ts / regressions.test.ts で検証し、
+    // ここではファイル出力と gh pr comment --body-file の経路でバッククォートやシェル構文が欠落・展開されないことを確かめる。
+    "偽エージェントがファイル書き込みと gh pr comment --body-file で要約を投稿したとき、バッククォートやシェル構文を含む result.md がそのまま 1 回分記録される",
     async () => {
       setup();
       const summaryBody = [
