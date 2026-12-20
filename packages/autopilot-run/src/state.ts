@@ -2,6 +2,7 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -28,9 +29,32 @@ import { join } from "node:path";
  *   gate-src-<名前>.md  autopilot が基点から取り出したゲートの手順書
  *   gate-N-<名前>.md  ゲート検証担当が書く。N 周目の手順の実行結果と合否
  *   result.md     最後に要約担当が書く。人間向けの要約
+ *   history/      起動時に前回の実行結果（result.md・needs-human.md・review-*.md 等）を退避する先
  */
 
 export const STATE_DIR = ".autopilot";
+
+const ARCHIVE_EXACT = new Set(["result.md", "needs-human.md"]);
+const ARCHIVE_PATTERNS = [
+  /^review-.*\.md$/,
+  /^spec-review-.*\.md$/,
+  /^gate-.*\.md$/,
+  /^ci-fail-.*\.log$/,
+  /^inbox-.*\.md$/,
+  /^agent-.*\.log$/,
+];
+
+function shouldArchive(name: string): boolean {
+  return ARCHIVE_EXACT.has(name) || ARCHIVE_PATTERNS.some((p) => p.test(name));
+}
+
+function formatTimestamp(d: Date): string {
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  const date = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+  const time = `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const ms = pad(d.getMilliseconds(), 3);
+  return `${date}-${time}-${ms}`;
+}
 
 export class State {
   readonly dir: string;
@@ -92,6 +116,34 @@ export class State {
     const name = `inbox-${round}.md`;
     renameSync(path, this.file(name));
     return name;
+  }
+
+  /** 前回の実行結果を .autopilot/history/<timestamp>/ へ退避する。対象が無ければ null。 */
+  archivePreviousRun(now: Date = new Date()): string | null {
+    const targets = readdirSync(this.dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && shouldArchive(e.name))
+      .map((e) => e.name)
+      .sort();
+    if (targets.length === 0) return null;
+
+    const historyRoot = this.file("history");
+    mkdirSync(historyRoot, { recursive: true });
+    const base = formatTimestamp(now);
+    let dirName = base;
+    let suffix = 2;
+    while (existsSync(join(historyRoot, dirName))) {
+      dirName = `${base}-${suffix}`;
+      suffix++;
+    }
+    const dest = `history/${dirName}`;
+    const destAbs = this.file(dest);
+    mkdirSync(destAbs);
+
+    for (const name of targets) {
+      renameSync(this.file(name), join(destAbs, name));
+    }
+    this.log(`前回の実行結果を ${this.rel(dest)} へ退避した (${targets.length} 件)`);
+    return dest;
   }
 
   runningPid(): number | null {

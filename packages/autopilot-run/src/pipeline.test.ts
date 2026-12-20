@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { CI_LIMITS } from "./ci.ts";
 import { assignRoles } from "./models.ts";
 import {
+  RESULT_WARN_CHARS,
   reviewFileName,
   reviewFileNames,
   runPipeline,
@@ -1229,5 +1230,57 @@ describe("runPipeline: 仕様検討（--from spec）", () => {
     expect(h.logs).toContain(
       "PR 番号の取得に失敗した (GitHub 通信エラー)。PR コメントの投稿は行わず要約を作成する",
     );
+  });
+});
+
+describe("runPipeline: 異常に長い result.md の検出", () => {
+  const warnText = (len: number) =>
+    `警告: result.md が異常に長い (${len} 文字 > ${RESULT_WARN_CHARS} 文字)。コマンド出力が混入している可能性がある`;
+
+  test("通常終端で result.md が閾値を超えたら run.log に警告を書き、done は変えない", async () => {
+    expect(RESULT_WARN_CHARS).toBe(8_000);
+    const h = pipelineHarness({ commits: [true, false] });
+    const orig = h.deps.runAgent;
+    h.deps.runAgent = async (inv, prompt, opts) => {
+      const r = await orig(inv, prompt, opts);
+      if (prompt.includes("人間向けの要約を .autopilot/result.md に書く")) {
+        h.deps.state.write("result.md", "a".repeat(RESULT_WARN_CHARS + 1));
+      }
+      return r;
+    };
+    expect(await runPipeline(cfg, h.deps)).toEqual({ kind: "done" });
+    expect(h.logs).toContain(warnText(RESULT_WARN_CHARS + 1));
+  });
+
+  test("--from spec の needs-human 終端でも result.md が閾値を超えたら警告を書く", async () => {
+    const h = pipelineHarness({
+      commits: [],
+      failAgent: (_, k) => k === "specReview",
+    });
+    const orig = h.deps.runAgent;
+    h.deps.runAgent = async (inv, prompt, opts) => {
+      const r = await orig(inv, prompt, opts);
+      if (prompt.includes("人間向けの要約を .autopilot/result.md に書く")) {
+        h.deps.state.write("result.md", "b".repeat(RESULT_WARN_CHARS + 5));
+      }
+      return r;
+    };
+    const outcome = await runPipeline({ ...cfg, from: "spec" }, h.deps);
+    expect(outcome).toEqual({ kind: "needs-human", reason: "仕様レビュー担当が全員失敗した" });
+    expect(h.logs).toContain(warnText(RESULT_WARN_CHARS + 5));
+  });
+
+  test("result.md が閾値以下なら警告を出さない", async () => {
+    const h = pipelineHarness({ commits: [true, false] });
+    const orig = h.deps.runAgent;
+    h.deps.runAgent = async (inv, prompt, opts) => {
+      const r = await orig(inv, prompt, opts);
+      if (prompt.includes("人間向けの要約を .autopilot/result.md に書く")) {
+        h.deps.state.write("result.md", "c".repeat(RESULT_WARN_CHARS));
+      }
+      return r;
+    };
+    expect(await runPipeline(cfg, h.deps)).toEqual({ kind: "done" });
+    expect(h.logs.some((l) => l.includes("result.md が異常に長い"))).toBe(false);
   });
 });

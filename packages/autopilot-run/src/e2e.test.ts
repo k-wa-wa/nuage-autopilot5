@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type FakeWorld, fakeWorld, git, runMain, spawnMain, tempRepo } from "./testing/helpers.ts";
 
@@ -226,15 +226,26 @@ describe("--local", () => {
   );
 
   test(
-    "前回の result.md は始める前に消す（古い要約を報告させない）",
+    "前回の result.md 等は始める前に history/ へ退避し、今回の実行に混ぜない",
     async () => {
       setup();
       writeFileSync(join(env.dir, "result.md"), "前回の要約\n");
       writeFileSync(join(env.dir, "needs-human.md"), "前回の引き継ぎ\n");
+      writeFileSync(join(env.dir, "review-2-claude.md"), "前回のレビュー2\n");
+      writeFileSync(join(env.dir, "gate-1-e2e.md"), "前回のゲート\n");
+      writeFileSync(join(env.dir, "decisions.md"), "引き継ぐ判断\n");
       env.world.scripts({ claude: { implement: [] }, agy: { review: ["say:指摘なし"] } });
       await main(["--local"]);
       expect(read("result.md")).not.toContain("前回の要約");
       expect(existsSync(join(env.dir, "needs-human.md"))).toBe(false);
+      expect(existsSync(join(env.dir, "review-2-claude.md"))).toBe(false);
+      expect(existsSync(join(env.dir, "gate-1-e2e.md"))).toBe(false);
+      expect(read("decisions.md")).toBe("引き継ぐ判断\n");
+      const historyDirs = readdirSync(join(env.dir, "history"));
+      expect(historyDirs).toHaveLength(1);
+      expect(
+        readFileSync(join(env.dir, "history", historyDirs[0]!, "review-2-claude.md"), "utf8"),
+      ).toBe("前回のレビュー2\n");
     },
     TIMEOUT,
   );
@@ -778,6 +789,105 @@ describe("仕様検討の E2E (--from spec)", () => {
       // 要約担当に未確定の spec.md が渡っていること
       const sumCall = env.world.calls().find((c) => c.kind === "summarize")!;
       expect(sumCall.prompt).toContain(".autopilot/spec.md");
+    },
+    TIMEOUT,
+  );
+});
+
+describe("バッククォートを含む要約投稿と前回実行結果の分離", () => {
+  test(
+    "1回目の review-2-claude.md 等が 2回目の開始時に history/ へ退避され、2回目の .autopilot/ 直下に混在しない",
+    async () => {
+      setup();
+      // 1回目の実行で残ったファイルを再現する
+      writeFileSync(join(env.dir, "review-1-claude.md"), "1回目レビュー1\n");
+      writeFileSync(join(env.dir, "review-2-claude.md"), "1回目レビュー2\n");
+      writeFileSync(join(env.dir, "spec-review-1-claude.md"), "1回目仕様レビュー\n");
+      writeFileSync(join(env.dir, "gate-1-e2e.md"), "1回目ゲート\n");
+      writeFileSync(join(env.dir, "ci-fail-1.log"), "1回目CI失敗\n");
+      writeFileSync(join(env.dir, "inbox-1.md"), "1回目追加指示\n");
+      writeFileSync(join(env.dir, "agent-stdout.log"), "1回目標準出力\n");
+      writeFileSync(join(env.dir, "agent-review-2-claude.md.log"), "1回目エージェントログ\n");
+      writeFileSync(join(env.dir, "decisions.md"), "継続する判断\n");
+
+      env.world.scripts({
+        claude: { implement: ["commit"], fix: [], summarize: ["result"] },
+        agy: { review: ["say:判定: must なし\n確かめたこと: 差分"] },
+      });
+
+      const r = await main(["--local"]);
+      expect(r.code).toBe(0);
+      expect(status()).toBe("done");
+
+      // 2回目の .autopilot/ 直下には前回の review-2-claude.md 等が残っていない
+      for (const oldFile of [
+        "review-1-claude.md",
+        "review-2-claude.md",
+        "spec-review-1-claude.md",
+        "gate-1-e2e.md",
+        "ci-fail-1.log",
+        "inbox-1.md",
+        "agent-review-2-claude.md.log",
+      ]) {
+        expect(existsSync(join(env.dir, oldFile))).toBe(false);
+      }
+      // agent-stdout.log は 2回目で新しく作られるため、前回の内容は残っていない
+      expect(read("agent-stdout.log")).not.toContain("1回目標準出力");
+      // 2回目のレビュー結果は直下にある
+      expect(read("review-1-agy.md")).toContain("判定: must なし");
+      expect(read("decisions.md")).toBe("継続する判断\n");
+
+      // 前回ファイルは history/<dir>/ に退避されている
+      const historyDirs = readdirSync(join(env.dir, "history"));
+      expect(historyDirs).toHaveLength(1);
+      const archivedDir = join(env.dir, "history", historyDirs[0]!);
+      expect(readFileSync(join(archivedDir, "review-2-claude.md"), "utf8")).toBe(
+        "1回目レビュー2\n",
+      );
+      expect(readFileSync(join(archivedDir, "agent-stdout.log"), "utf8")).toBe("1回目標準出力\n");
+      expect(read("run.log")).toContain(
+        `前回の実行結果を .autopilot/history/${historyDirs[0]} へ退避した (8 件)`,
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "バッククォートやシェル構文を含む result.md が語句欠落やコマンド実行なしで 1 回だけ PR コメントに投稿される",
+    async () => {
+      setup();
+      const summaryBody = [
+        "## 要約",
+        "- `hidden` フラグとコミット `abc1234` を確認した。",
+        "- 検証で `./scripts/check.sh` を実行し、$(echo INJECTED) や $HOME も文字列として記載した。",
+        "- シングルクォート 'EOF' とダブルクォート \"quoted\" を含む。",
+      ].join("\n");
+
+      env.world.scripts({
+        claude: {
+          implement: ["commit", "push", "pr"],
+          fix: [],
+          summarize: [`result:${summaryBody}`, "comment"],
+        },
+        agy: {
+          review: ["say:判定: must なし\n確かめたこと: 差分"],
+        },
+      });
+      env.world.checks([["pass"]]);
+
+      const r = await main([]);
+      expect(r.code).toBe(0);
+      expect(status()).toBe("done");
+
+      expect(read("result.md")).toBe(summaryBody);
+      const comments = env.world.comments();
+      expect(comments).toHaveLength(1);
+      expect(comments[0]?.args).toEqual(["pr", "comment", "--body-file", ".autopilot/result.md"]);
+      expect(comments[0]?.body).toBe(summaryBody);
+      expect(comments[0]?.body).toContain("`hidden`");
+      expect(comments[0]?.body).toContain("`./scripts/check.sh`");
+      expect(comments[0]?.body).toContain("$(echo INJECTED)");
+      expect(read("run.log")).not.toContain("result.md が異常に長い");
     },
     TIMEOUT,
   );

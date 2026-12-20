@@ -44,10 +44,26 @@ describe("プロンプト", () => {
     }
   });
 
-  test("PR モードは push と PR 作成を指示し、Draft を禁じる", () => {
+  test("PR モードは push と PR 作成（--body-file）を指示し、Draft を禁じる", () => {
     expect(prompts.implement("pr", ".autopilot/request.md")).toContain("push");
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("gh pr create");
+    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("gh pr create --body-file");
     expect(prompts.implement("pr", ".autopilot/request.md")).toContain("Draft にはしない");
+  });
+
+  test("ファイル作成・編集を行う担当にはシェル渡し禁止を含め、読み取り専用担当には含めない", () => {
+    const specFixPrompt = prompts.specFix({
+      specPath: ".autopilot/spec.md",
+      requestPath: ".autopilot/request.md",
+      reviews: [".autopilot/spec-review-1-claude.md"],
+    });
+    for (const p of [all.implement, all.fix, all.summarize, all.spec, specFixPrompt]) {
+      expect(p).toContain("ファイル編集の機能を使い");
+      expect(p).toContain("シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない");
+      expect(p).toContain("--body-file や -F 等で渡す");
+    }
+    for (const p of [all.review, all.specReview, all.gate]) {
+      expect(p).not.toContain("ファイル編集の機能を使い");
+    }
   });
 
   test("--local は push も PR 作成もさせない", () => {
@@ -190,15 +206,30 @@ describe("プロンプト", () => {
   });
 
   test("要約は PR があるときだけ PR コメントを投稿させ、担当・件数・主な指摘を書かせる", () => {
-    expect(prompts.summarize("abc", 7, "done", ".autopilot/request.md")).toContain(
+    const withPr = prompts.summarize("abc", 7, "done", ".autopilot/request.md");
+    expect(withPr).toContain(
       "PR #7 に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する",
     );
-    expect(prompts.summarize("abc", 7, "done", ".autopilot/request.md")).not.toContain(
-      "gh pr edit --body",
+    expect(withPr).toContain("投稿は 1 回だけにする");
+    expect(withPr).toContain("gh pr comment 7 --edit-last --body-file .autopilot/result.md");
+    expect(withPr).toContain(
+      "投稿の前に .autopilot/result.md を読み直し、語の欠けや意図しないコマンド出力の混入が無いことを確かめる",
     );
-    expect(prompts.summarize("abc", null, "done", ".autopilot/request.md")).not.toContain("PR #");
-    expect(prompts.summarize("abc", null, "done", ".autopilot/request.md")).not.toContain(
-      "gh pr comment",
+    expect(withPr).not.toContain("gh pr edit");
+
+    const withoutPr = prompts.summarize("abc", null, "done", ".autopilot/request.md");
+    expect(withoutPr).not.toContain("PR #");
+    expect(withoutPr).not.toContain("gh pr comment");
+    expect(withoutPr).not.toContain("gh pr edit");
+    expect(withoutPr).toContain(
+      "完了の前に .autopilot/result.md を読み直し、語の欠けや意図しないコマンド出力の混入が無いことを確かめる",
+    );
+
+    expect(all.summarize).toContain(
+      ".autopilot/result.md はファイル編集の機能で書き、シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない",
+    );
+    expect(all.summarize).toContain(
+      ".autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない",
     );
     expect(all.summarize).toContain("仕様の要点");
     expect(all.summarize).toContain("仕様レビューとコードレビューそれぞれの担当（CLI・モデル）");

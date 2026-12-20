@@ -36,6 +36,9 @@ export const CI_POLL_MS = 30_000;
 /** 仕様レビューの上限回数。 */
 export const MAX_SPEC_ROUNDS = 2;
 
+/** result.md が異常に長い（コマンド出力の混入等）とみなして警告を出す文字数の閾値。 */
+export const RESULT_WARN_CHARS = 8_000;
+
 /** どこから始めるか。spec は仕様検討から、review はレビューから、gate はゲートから。 */
 export const START_POINTS = ["spec", "implement", "review", "gate"] as const;
 export type StartPoint = (typeof START_POINTS)[number];
@@ -229,7 +232,6 @@ export async function runPipeline(cfg: Config, d: Deps): Promise<Outcome> {
     const specRes = await runSpecPhase(cfg, d, runner);
     if (specRes.kind !== "done") {
       if (specRes.outcome.kind === "needs-human") {
-        d.state.stage("summarizing");
         // この実行で検討担当が spec.md を書いた場合のみ、未確定の仕様案として渡す
         const summarySpecPath = specRes.writtenSpec ? d.state.rel("spec.md") : specPath;
         let pr: number | null = null;
@@ -243,17 +245,7 @@ export async function runPipeline(cfg: Config, d: Deps): Promise<Outcome> {
             );
           }
         }
-        if (
-          !(
-            await runner.run(
-              cfg.summarize,
-              prompts.summarize(cfg.baseSha, pr, formatOutcome(specRes.outcome), summarySpecPath),
-              { writes: false },
-            )
-          ).ok
-        ) {
-          d.state.log("要約担当が異常終了した");
-        }
+        await runSummarize(cfg, d, runner, pr, specRes.outcome, summarySpecPath);
       }
       return specRes.outcome;
     }
@@ -297,6 +289,18 @@ export async function runPipeline(cfg: Config, d: Deps): Promise<Outcome> {
     : await rounds(cfg, d, runner, writer, mode, pr, specPath);
   if (outcome.kind === "failed") return outcome;
 
+  await runSummarize(cfg, d, runner, pr, outcome, specPath);
+  return outcome;
+}
+
+async function runSummarize(
+  cfg: Config,
+  d: Deps,
+  runner: Runner,
+  pr: number | null,
+  outcome: Outcome,
+  specPath: string,
+): Promise<void> {
   d.state.stage("summarizing");
   // 要約はコードを書き換えない（result.md の作成と PR コメント投稿のみ）ので、利用不能時は次のモデルで試し直す。
   // コメント投稿後に利用上限等で失敗すると二重投稿があり得るが、滅多に起きないため許容する（問題になれば投稿済み確認などを検討）。
@@ -311,7 +315,12 @@ export async function runPipeline(cfg: Config, d: Deps): Promise<Outcome> {
   ) {
     d.state.log("要約担当が異常終了した");
   }
-  return outcome;
+  const result = d.state.read("result.md");
+  if (result !== null && result.length > RESULT_WARN_CHARS) {
+    d.state.log(
+      `警告: result.md が異常に長い (${result.length} 文字 > ${RESULT_WARN_CHARS} 文字)。コマンド出力が混入している可能性がある`,
+    );
+  }
 }
 
 type SpecPhaseResult = { kind: "done" } | { kind: "abort"; outcome: Outcome; writtenSpec: boolean };

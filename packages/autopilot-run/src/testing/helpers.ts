@@ -383,6 +383,8 @@ export type Action =
   | "push"
   | "pr"
   | "result"
+  | `result:${string}`
+  | "comment"
   | "spec"
   | "fail"
   | "unavailable"
@@ -405,6 +407,7 @@ export interface FakeWorld {
   /** 偽の CLI が呼ばれた記録。 */
   calls(): { name: string; kind: PromptKind; prompt: string; args: string[]; orca: string[] }[];
   ghLog(): string[];
+  comments(): { args: string[]; body: string }[];
 }
 
 const FAKE_AGENT = `
@@ -444,6 +447,8 @@ for (const a of actions) {
   } else if (a === "push") sh("git", "push", "-q", "origin", "HEAD");
   else if (a === "pr") sh("gh", "pr", "create", "--fill");
   else if (a === "result") writeFileSync(".autopilot/result.md", "要約\\n");
+  else if (a.startsWith("result:")) writeFileSync(".autopilot/result.md", a.slice("result:".length));
+  else if (a === "comment") sh("gh", "pr", "comment", "--body-file", ".autopilot/result.md");
   else if (a === "spec") writeFileSync(".autopilot/spec.md", "# 仕様\\n実装する\\n");
   else if (a === "fail") process.exit(3);
   else if (a === "unavailable") { console.error("Rate limit exceeded"); process.exit(3); }
@@ -480,7 +485,20 @@ const git = (...a) => Bun.spawnSync(["git", ...a]).stdout.toString().trim();
 if (process.env.FAKE_GH_NO_AUTH) { console.error(GH_NO_AUTH); process.exit(4); }
 if (has("repo", "view")) out("main");
 if (has("pr", "create")) { writeFileSync(prFile, "7"); out("https://github.com/o/r/pull/7"); }
-if (has("pr", "comment")) out("");
+if (has("pr", "comment")) {
+  let body = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--body-file" || a === "-F") body = readFileSync(args[++i], "utf8");
+    else if (a.startsWith("--body-file=")) body = readFileSync(a.slice("--body-file=".length), "utf8");
+    else if (a.startsWith("-F=")) body = readFileSync(a.slice("-F=".length), "utf8");
+    else if (a === "--body" || a === "-b") body = args[++i] ?? "";
+    else if (a.startsWith("--body=")) body = a.slice("--body=".length);
+    else if (a.startsWith("-b=")) body = a.slice("-b=".length);
+  }
+  appendFileSync(join(state, "comments.jsonl"), JSON.stringify({ args, body }) + "\\n");
+  out("");
+}
 if (has("pr", "edit")) out("");
 if (has("pr", "view", "number")) existsSync(prFile) ? out(readFileSync(prFile, "utf8")) : fail('no pull requests found for branch "' + git("branch", "--show-current") + '"');
 if (has("pr", "view", "headRefOid")) {
@@ -533,7 +551,9 @@ export function fakeWorld(
 
   const readLines = (name: string): string[] => {
     const path = join(stateDir, name);
-    return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : [];
+    if (!existsSync(path)) return [];
+    const text = readFileSync(path, "utf8").trim();
+    return text ? text.split("\n") : [];
   };
   return {
     bin,
@@ -543,6 +563,7 @@ export function fakeWorld(
     openPr: (n) => writeFileSync(join(stateDir, "pr"), String(n)),
     calls: () => readLines("calls.jsonl").map((l) => JSON.parse(l)),
     ghLog: () => readLines("gh.log"),
+    comments: () => readLines("comments.jsonl").map((l) => JSON.parse(l)),
   };
 }
 

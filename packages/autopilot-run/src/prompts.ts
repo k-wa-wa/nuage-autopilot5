@@ -6,14 +6,18 @@
 const AUTONOMOUS_RULES = `人間は不在なので質問しない。
 禁止: PR のマージ、Issue・PR のクローズ、既定ブランチへの push、.autopilot/ のコミット、機密情報（APIキー・秘密鍵・未暗号化 SOPS 等）のコミットや Issue・PR への投稿。`;
 
+const FILE_EDIT_RULES = `ファイルへの書き込みや長い文章（PR 本文・コミットメッセージ等）の作成にはファイル編集の機能を使い、シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない。
+コマンドへ長文を渡すときも、ファイル編集の機能で書いたファイルを --body-file や -F 等で渡す（作業ツリーに一時ファイルを作った場合は使い終えたら消す）。`;
+
 const RULES = `あなたは自律実行の担当である。${AUTONOMOUS_RULES}
-迷ったら妥当な方を選び、判断と理由を .autopilot/decisions.md に追記する。`;
+迷ったら妥当な方を選び、判断と理由を .autopilot/decisions.md に追記する。
+${FILE_EDIT_RULES}`;
 
 export type ShipMode = "pr" | "local";
 
 function ship(mode: ShipMode): string {
   return mode === "pr"
-    ? "変更を commit して作業ブランチを push する。PR が無ければ gh pr create で作る（本文に request の要点、関連 Issue があれば Closes #番号）。Draft にはしない。"
+    ? "変更を commit して作業ブランチを push する。PR が無ければ gh pr create --body-file で作る（本文はファイル編集の機能で書き、request の要点と関連 Issue があれば Closes #番号 を含める）。Draft にはしない。"
     : "変更は commit まで行う。push と PR 作成はしない。";
 }
 
@@ -36,6 +40,7 @@ export function spec(input: SpecInput): string {
   return `あなたは仕様検討の担当である。コードは一切変更しない。
 ${AUTONOMOUS_RULES}
 迷ったら妥当な方を選び、判断と理由を .autopilot/decisions.md に追記する。
+${FILE_EDIT_RULES}
 
 ${input.requestPath} とコードを読み、${input.specPath} を書く。
 内容: 目的 / 仕様 / 受け入れ条件 / 設計判断とその理由。
@@ -77,6 +82,7 @@ export interface SpecFixInput {
 
 export function specFix(input: SpecFixInput): string {
   return `${AUTONOMOUS_RULES}
+${FILE_EDIT_RULES}
 
 あなたは仕様検討の担当である。コードは一切変更しない。
 仕様レビュー結果を読み、${input.specPath} の must と should を直す。nit は直さなくてよい。
@@ -259,17 +265,22 @@ export function summarize(
   outcome: string,
   specPath: string,
 ): string {
+  const verifyStep =
+    pr !== null
+      ? "\n投稿の前に .autopilot/result.md を読み直し、語の欠けや意図しないコマンド出力の混入が無いことを確かめる。"
+      : "\n完了の前に .autopilot/result.md を読み直し、語の欠けや意図しないコマンド出力の混入が無いことを確かめる。";
+  const commentStep =
+    pr !== null
+      ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。投稿は 1 回だけにする。投稿後に修正するときは新しく投稿せず、gh pr comment ${pr} --edit-last --body-file .autopilot/result.md で投稿済みのコメントを編集する。`
+      : "";
   return `${RULES}
 
 ${specPath}・decisions.md・review-*.md・gate-*.md・spec-review-*.md・needs-human.md（存在する場合）と \`git log ${baseSha}..HEAD\` を元に、人間向けの要約を .autopilot/result.md に書く。
+.autopilot/result.md はファイル編集の機能で書き、シェル（ヒアドキュメント・echo・printf・python -c 等）で本文を渡さない。
 今回の結果は「${outcome}」である（autopilot が決めた。needs-human ならその理由を「人間の判断が必要なこと」に必ず書き、選択肢と推奨を添える）。
 内容: 仕様の要点 / 何をしたか / 主な判断とその理由 / 見送った指摘 / 人間の判断が必要なこと。needs-human.md の理由や、ゲートの判定不能・実行失敗なども確認し、判断が必要なことが無ければ「なし」と書く。短く。
 仕様の要点として、依頼および ${specPath} から何を実現したか（仕様未確定の場合はその旨と仕様案の要点）を書く。
 レビュー結果について、仕様レビューとコードレビューそれぞれの担当（CLI・モデル）、判定（must あり / なし）、must / should の件数、主な指摘を書く。
-gate-src-*.md は手順書なので結果と混同しない。run.log と照合して今回の実行の結果だけを扱う。
-ゲート結果について、ゲートごとの判定と担当（CLI・モデル）を書く（対象外・判定不能もその旨を書く）。${
-    pr
-      ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。`
-      : ""
-  }`;
+gate-src-*.md は手順書なので結果と混同しない。.autopilot/history/ 配下は過去の実行分であるため要約の対象に含めない。run.log と照合して今回の実行の結果だけを扱う。
+ゲート結果について、ゲートごとの判定と担当（CLI・モデル）を書く（対象外・判定不能もその旨を書く）。${verifyStep}${commentStep}`;
 }
