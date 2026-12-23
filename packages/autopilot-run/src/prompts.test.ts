@@ -235,15 +235,20 @@ describe("プロンプト", () => {
       const commentIdx = p.indexOf(
         "PR #7 に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する",
       );
-      const reviewerIdx = p.indexOf("gh pr edit 7 --add-reviewer <名前>");
+      const reviewerIdx = p.indexOf(
+        "gh api -X POST repos/{owner}/{repo}/pulls/7/requested_reviewers -f 'reviewers[]=<名前>'",
+      );
       expect(commentIdx).toBeGreaterThan(-1);
       expect(reviewerIdx).toBeGreaterThan(commentIdx);
+      expect(p).not.toContain("gh pr edit");
       expect(p).toContain("共通ルールでレビュワーが決まっていれば");
       expect(p).toContain("決まっていなければ付けない");
+      expect(p).toContain("gh api repos/{owner}/{repo}/pulls/7/requested_reviewers");
+      expect(p).toContain("失敗したら理由を .autopilot/result.md に追記する");
     }
 
     const noPr = prompts.summarize("abc", null, "done", ".autopilot/request.md");
-    expect(noPr).not.toContain("--add-reviewer");
+    expect(noPr).not.toContain("requested_reviewers");
     expect(noPr).not.toContain("レビュワー");
   });
 

@@ -269,7 +269,7 @@ ${specPath}・decisions.md・review-*.md・gate-*.md・spec-review-*.md・needs-
 gate-src-*.md は手順書なので結果と混同しない。run.log と照合して今回の実行の結果だけを扱う。
 ゲート結果について、ゲートごとの判定と担当（CLI・モデル）を書く（対象外・判定不能もその旨を書く）。${
     pr
-      ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。投稿した後、共通ルールでレビュワーが決まっていれば、done でも needs-human でも gh pr edit ${pr} --add-reviewer <名前> で付ける（決まっていなければ付けない）。`
+      ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。投稿した後、共通ルールでレビュワーが決まっていれば、done でも needs-human でも \`gh api -X POST repos/{owner}/{repo}/pulls/${pr}/requested_reviewers -f 'reviewers[]=<名前>'\` で付ける（決まっていなければ付けない）。付与後は \`gh api repos/{owner}/{repo}/pulls/${pr}/requested_reviewers\` で確かめ、失敗したら理由を .autopilot/result.md に追記する。`
       : ""
   }`;
 }
