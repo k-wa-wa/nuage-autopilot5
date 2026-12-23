@@ -13,7 +13,7 @@ export type ShipMode = "pr" | "local";
 
 function ship(mode: ShipMode): string {
   return mode === "pr"
-    ? "変更を commit して作業ブランチを push する。PR が無ければ gh pr create で作る（本文に request の要点、関連 Issue があれば Closes #番号）。Draft にはしない。"
+    ? "変更を commit して作業ブランチを push する。PR が無ければ gh pr create で作る（本文に request の要点、関連 Issue があれば Closes #番号）。Draft にはしない。共通ルールにレビュワーの指定があっても、この段階（PR 作成時・修正時）ではレビュワーを付けない（最後に要約担当が付ける）。"
     : "変更は commit まで行う。push と PR 作成はしない。";
 }
 
@@ -269,7 +269,7 @@ ${specPath}・decisions.md・review-*.md・gate-*.md・spec-review-*.md・needs-
 gate-src-*.md は手順書なので結果と混同しない。run.log と照合して今回の実行の結果だけを扱う。
 ゲート結果について、ゲートごとの判定と担当（CLI・モデル）を書く（対象外・判定不能もその旨を書く）。${
     pr
-      ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。`
+      ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。投稿した後、共通ルールでレビュワーが決まっていれば、done でも needs-human でも gh pr edit ${pr} --add-reviewer <名前> で付ける（決まっていなければ付けない）。`
       : ""
   }`;
 }

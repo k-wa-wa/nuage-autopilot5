@@ -44,10 +44,25 @@ describe("プロンプト", () => {
     }
   });
 
-  test("PR モードは push と PR 作成を指示し、Draft を禁じる", () => {
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("push");
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("gh pr create");
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("Draft にはしない");
+  test("PR モードは push と PR 作成を指示し、Draft を禁じ、レビュワーを付けさせない", () => {
+    for (const p of [
+      prompts.implement("pr", ".autopilot/request.md"),
+      prompts.fix({
+        mode: "pr",
+        scope: "must-should",
+        reviews: [],
+        ciLog: null,
+        inbox: null,
+        specPath: ".autopilot/request.md",
+      }),
+    ]) {
+      expect(p).toContain("push");
+      expect(p).toContain("gh pr create");
+      expect(p).toContain("Draft にはしない");
+      expect(p).toContain("共通ルールにレビュワーの指定があっても");
+      expect(p).toContain("レビュワーを付けない");
+      expect(p).toContain("最後に要約担当が付ける");
+    }
   });
 
   test("--local は push も PR 作成もさせない", () => {
@@ -212,6 +227,24 @@ describe("プロンプト", () => {
     expect(all.summarize).toContain("needs-human.md");
     expect(all.summarize).toContain("ゲートごとの判定と担当（CLI・モデル）");
     expect(all.summarize).toContain("対象外・判定不能もその旨を書く");
+  });
+
+  test("要約は PR があるときだけ PR コメント投稿後にレビュワー付与を指示する", () => {
+    for (const outcome of ["done", "needs-human: テストが通らない"]) {
+      const p = prompts.summarize("abc", 7, outcome, ".autopilot/request.md");
+      const commentIdx = p.indexOf(
+        "PR #7 に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する",
+      );
+      const reviewerIdx = p.indexOf("gh pr edit 7 --add-reviewer <名前>");
+      expect(commentIdx).toBeGreaterThan(-1);
+      expect(reviewerIdx).toBeGreaterThan(commentIdx);
+      expect(p).toContain("共通ルールでレビュワーが決まっていれば");
+      expect(p).toContain("決まっていなければ付けない");
+    }
+
+    const noPr = prompts.summarize("abc", null, "done", ".autopilot/request.md");
+    expect(noPr).not.toContain("--add-reviewer");
+    expect(noPr).not.toContain("レビュワー");
   });
 
   test("要約に終わり方と理由を渡し、needs-human の理由を人間に渡させる", () => {
