@@ -13,7 +13,7 @@ export type ShipMode = "pr" | "local";
 
 function ship(mode: ShipMode): string {
   return mode === "pr"
-    ? "変更を commit して作業ブランチを push する。PR が無ければ gh pr create で作る（本文に request の要点、関連 Issue があれば Closes #番号）。Draft にはしない。あなたは PR にレビュワーを追加しない。共通ルールがレビュワーの追加を求めていても、追加しない。レビュワーは、あなたの作業の後に動く要約担当が追加する。"
+    ? "変更を commit して作業ブランチを push する。PR が無ければ gh pr create で作る（本文に request の要点、関連 Issue があれば Closes #番号）。Draft にはしない。共通ルールに指定があっても、レビュワーは追加しない。最後に要約担当が追加する。"
     : "変更は commit まで行う。push と PR 作成はしない。";
 }
 
@@ -270,11 +270,7 @@ gate-src-*.md は手順書なので結果と混同しない。run.log と照合�
 ゲート結果について、ゲートごとの判定と担当（CLI・モデル）を書く（対象外・判定不能もその旨を書く）。${
     pr
       ? `\nPR #${pr} に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する。
-コメントを投稿したら、PR #${pr} にレビュワーを追加する。今回の結果が done でも needs-human でも、次の手順で行う。
-1. 共通ルールから、PR のレビュワーに指定された GitHub ユーザー名を探す。指定が無ければ、レビュワーを追加せずに終える。
-2. \`gh api -X POST repos/{owner}/{repo}/pulls/${pr}/requested_reviewers -f 'reviewers[]=<ユーザー名>'\` を実行する。<ユーザー名> は 1 で見つけた名前に置き換える。{owner} と {repo} は gh が置き換えるので、そのまま書く。
-3. \`gh api repos/{owner}/{repo}/pulls/${pr}/requested_reviewers\` を実行し、出力の users にそのユーザー名があることを確かめる。
-4. 2 のコマンドが失敗したとき、または 3 でユーザー名が無いときは、レビュワーを追加できなかったことと、その理由を .autopilot/result.md に追記する。`
+投稿した後、共通ルールに PR のレビュワーの指定があれば \`gh api -X POST repos/{owner}/{repo}/pulls/${pr}/requested_reviewers -f 'reviewers[]=<ユーザー名>'\` で追加する。追加できなければ、その理由を .autopilot/result.md に追記する。`
       : ""
   }`;
 }

@@ -59,9 +59,8 @@ describe("プロンプト", () => {
       expect(p).toContain("push");
       expect(p).toContain("gh pr create");
       expect(p).toContain("Draft にはしない");
-      expect(p).toContain("共通ルールがレビュワーの追加を求めていても、追加しない");
-      expect(p).toContain("あなたは PR にレビュワーを追加しない");
-      expect(p).toContain("あなたの作業の後に動く要約担当が追加する");
+      expect(p).toContain("共通ルールに指定があっても、レビュワーは追加しない");
+      expect(p).toContain("最後に要約担当が追加する");
     }
   });
 
@@ -241,9 +240,7 @@ describe("プロンプト", () => {
       expect(commentIdx).toBeGreaterThan(-1);
       expect(reviewerIdx).toBeGreaterThan(commentIdx);
       expect(p).not.toContain("gh pr edit");
-      expect(p).toContain("今回の結果が done でも needs-human でも");
-      expect(p).toContain("指定が無ければ、レビュワーを追加せずに終える");
-      expect(p).toContain("gh api repos/{owner}/{repo}/pulls/7/requested_reviewers");
+      expect(p).toContain("共通ルールに PR のレビュワーの指定があれば");
       expect(p).toContain("その理由を .autopilot/result.md に追記する");
     }
 
