@@ -44,10 +44,24 @@ describe("プロンプト", () => {
     }
   });
 
-  test("PR モードは push と PR 作成を指示し、Draft を禁じる", () => {
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("push");
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("gh pr create");
-    expect(prompts.implement("pr", ".autopilot/request.md")).toContain("Draft にはしない");
+  test("PR モードは push と PR 作成を指示し、Draft を禁じ、レビュワーを追加させない", () => {
+    for (const p of [
+      prompts.implement("pr", ".autopilot/request.md"),
+      prompts.fix({
+        mode: "pr",
+        scope: "must-should",
+        reviews: [],
+        ciLog: null,
+        inbox: null,
+        specPath: ".autopilot/request.md",
+      }),
+    ]) {
+      expect(p).toContain("push");
+      expect(p).toContain("gh pr create");
+      expect(p).toContain("Draft にはしない");
+      expect(p).toContain("共通ルールに指定があっても、レビュワーは追加しない");
+      expect(p).toContain("最後に要約担当が追加する");
+    }
   });
 
   test("--local は push も PR 作成もさせない", () => {
@@ -212,6 +226,27 @@ describe("プロンプト", () => {
     expect(all.summarize).toContain("needs-human.md");
     expect(all.summarize).toContain("ゲートごとの判定と担当（CLI・モデル）");
     expect(all.summarize).toContain("対象外・判定不能もその旨を書く");
+  });
+
+  test("要約は PR があるときだけ PR コメント投稿後にレビュワーの追加を指示する", () => {
+    for (const outcome of ["done", "needs-human: テストが通らない"]) {
+      const p = prompts.summarize("abc", 7, outcome, ".autopilot/request.md");
+      const commentIdx = p.indexOf(
+        "PR #7 に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する",
+      );
+      const reviewerIdx = p.indexOf(
+        "gh api -X POST repos/{owner}/{repo}/pulls/7/requested_reviewers -f 'reviewers[]=<ユーザー名>'",
+      );
+      expect(commentIdx).toBeGreaterThan(-1);
+      expect(reviewerIdx).toBeGreaterThan(commentIdx);
+      expect(p).not.toContain("gh pr edit");
+      expect(p).toContain("共通ルールに PR のレビュワーの指定があれば");
+      expect(p).toContain("その理由を .autopilot/result.md に追記する");
+    }
+
+    const noPr = prompts.summarize("abc", null, "done", ".autopilot/request.md");
+    expect(noPr).not.toContain("requested_reviewers");
+    expect(noPr).not.toContain("レビュワー");
   });
 
   test("要約に終わり方と理由を渡し、needs-human の理由を人間に渡させる", () => {
