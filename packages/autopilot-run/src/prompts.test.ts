@@ -44,7 +44,7 @@ describe("プロンプト", () => {
     }
   });
 
-  test("PR モードは push と PR 作成を指示し、Draft を禁じ、レビュワーを付けさせない", () => {
+  test("PR モードは push と PR 作成を指示し、Draft を禁じ、レビュワーを追加させない", () => {
     for (const p of [
       prompts.implement("pr", ".autopilot/request.md"),
       prompts.fix({
@@ -59,9 +59,9 @@ describe("プロンプト", () => {
       expect(p).toContain("push");
       expect(p).toContain("gh pr create");
       expect(p).toContain("Draft にはしない");
-      expect(p).toContain("共通ルールにレビュワーの指定があっても");
-      expect(p).toContain("レビュワーを付けない");
-      expect(p).toContain("最後に要約担当が付ける");
+      expect(p).toContain("共通ルールがレビュワーの追加を求めていても、追加しない");
+      expect(p).toContain("あなたは PR にレビュワーを追加しない");
+      expect(p).toContain("あなたの作業の後に動く要約担当が追加する");
     }
   });
 
@@ -229,22 +229,22 @@ describe("プロンプト", () => {
     expect(all.summarize).toContain("対象外・判定不能もその旨を書く");
   });
 
-  test("要約は PR があるときだけ PR コメント投稿後にレビュワー付与を指示する", () => {
+  test("要約は PR があるときだけ PR コメント投稿後にレビュワーの追加を指示する", () => {
     for (const outcome of ["done", "needs-human: テストが通らない"]) {
       const p = prompts.summarize("abc", 7, outcome, ".autopilot/request.md");
       const commentIdx = p.indexOf(
         "PR #7 に gh pr comment --body-file .autopilot/result.md により要約内容をコメントとして投稿する",
       );
       const reviewerIdx = p.indexOf(
-        "gh api -X POST repos/{owner}/{repo}/pulls/7/requested_reviewers -f 'reviewers[]=<名前>'",
+        "gh api -X POST repos/{owner}/{repo}/pulls/7/requested_reviewers -f 'reviewers[]=<ユーザー名>'",
       );
       expect(commentIdx).toBeGreaterThan(-1);
       expect(reviewerIdx).toBeGreaterThan(commentIdx);
       expect(p).not.toContain("gh pr edit");
-      expect(p).toContain("共通ルールでレビュワーが決まっていれば");
-      expect(p).toContain("決まっていなければ付けない");
+      expect(p).toContain("今回の結果が done でも needs-human でも");
+      expect(p).toContain("指定が無ければ、レビュワーを追加せずに終える");
       expect(p).toContain("gh api repos/{owner}/{repo}/pulls/7/requested_reviewers");
-      expect(p).toContain("失敗したら理由を .autopilot/result.md に追記する");
+      expect(p).toContain("その理由を .autopilot/result.md に追記する");
     }
 
     const noPr = prompts.summarize("abc", null, "done", ".autopilot/request.md");

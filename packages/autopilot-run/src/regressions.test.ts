@@ -643,16 +643,16 @@ describe("要約担当が gh pr edit --body で PR 本文を上書きし、実�
 });
 
 describe("read:org スコープの無い bot トークンで gh pr edit --add-reviewer が GraphQL 読み取りで失敗する", () => {
-  test("要約プロンプトは gh pr edit を使わず REST の requested_reviewers で付与・確認し、失敗時は result.md に追記させる", () => {
+  test("要約プロンプトは gh pr edit を使わず REST の requested_reviewers で追加・確認し、失敗時は result.md に追記させる", () => {
     // 実測: token scope が project, repo, workflow のみだと
     // gh pr edit 999999 --add-reviewer nonexistent は reviewRequests の GraphQL 読み取りで
     // read:org 不足エラーになる。一方 REST の requested_reviewers は read:org なしで動く。
     const p = prompts.summarize("base123", 31, "done", ".autopilot/request.md");
     expect(p).not.toContain("gh pr edit");
     expect(p).toContain(
-      "gh api -X POST repos/{owner}/{repo}/pulls/31/requested_reviewers -f 'reviewers[]=<名前>'",
+      "gh api -X POST repos/{owner}/{repo}/pulls/31/requested_reviewers -f 'reviewers[]=<ユーザー名>'",
     );
     expect(p).toContain("gh api repos/{owner}/{repo}/pulls/31/requested_reviewers");
-    expect(p).toContain("失敗したら理由を .autopilot/result.md に追記する");
+    expect(p).toContain("その理由を .autopilot/result.md に追記する");
   });
 });
